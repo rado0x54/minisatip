@@ -165,22 +165,24 @@ static int md5_crypt_phk(const char *pw, const char *salt, char *out,
         ep++;
     int sl = (int)(ep - sp);
     int pwl = (int)strlen(pw);
+    const size_t usl = static_cast<size_t>(sl);
+    const size_t upwl = static_cast<size_t>(pwl);
 
     MD5_CTX ctx, ctx1;
     MD5_Init(&ctx);
-    MD5_Update(&ctx, pw, pwl);
+    MD5_Update(&ctx, pw, upwl);
     MD5_Update(&ctx, magic, strlen(magic));
-    MD5_Update(&ctx, sp, sl);
+    MD5_Update(&ctx, sp, usl);
 
     MD5_Init(&ctx1);
-    MD5_Update(&ctx1, pw, pwl);
-    MD5_Update(&ctx1, sp, sl);
-    MD5_Update(&ctx1, pw, pwl);
+    MD5_Update(&ctx1, pw, upwl);
+    MD5_Update(&ctx1, sp, usl);
+    MD5_Update(&ctx1, pw, upwl);
     unsigned char final_md[16];
     MD5_Final(final_md, &ctx1);
 
     for (int pl = pwl; pl > 0; pl -= 16)
-        MD5_Update(&ctx, final_md, pl > 16 ? 16 : pl);
+        MD5_Update(&ctx, final_md, static_cast<size_t>(pl > 16 ? 16 : pl));
     memset(final_md, 0, sizeof(final_md));
 
     for (int i = pwl; i; i >>= 1) {
@@ -194,38 +196,43 @@ static int md5_crypt_phk(const char *pw, const char *salt, char *out,
     for (int i = 0; i < 1000; i++) {
         MD5_Init(&ctx1);
         if (i & 1)
-            MD5_Update(&ctx1, pw, pwl);
+            MD5_Update(&ctx1, pw, upwl);
         else
             MD5_Update(&ctx1, final_md, 16);
         if (i % 3)
-            MD5_Update(&ctx1, sp, sl);
+            MD5_Update(&ctx1, sp, usl);
         if (i % 7)
-            MD5_Update(&ctx1, pw, pwl);
+            MD5_Update(&ctx1, pw, upwl);
         if (i & 1)
             MD5_Update(&ctx1, final_md, 16);
         else
-            MD5_Update(&ctx1, pw, pwl);
+            MD5_Update(&ctx1, pw, upwl);
         MD5_Final(final_md, &ctx1);
     }
 
-    int n = snprintf(out, out_len, "$1$%.*s$", sl, sp);
+    int n = snprintf(out, static_cast<size_t>(out_len), "$1$%.*s$", sl, sp);
     if (n < 0 || n + 22 + 1 > out_len)
         return -1;
     char *p = out + n;
     unsigned long l;
-    l = (final_md[0] << 16) | (final_md[6] << 8) | final_md[12];
+    l = static_cast<unsigned long>((final_md[0] << 16) |
+                                   (final_md[6] << 8) | final_md[12]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[1] << 16) | (final_md[7] << 8) | final_md[13];
+    l = static_cast<unsigned long>((final_md[1] << 16) |
+                                   (final_md[7] << 8) | final_md[13]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[2] << 16) | (final_md[8] << 8) | final_md[14];
+    l = static_cast<unsigned long>((final_md[2] << 16) |
+                                   (final_md[8] << 8) | final_md[14]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[3] << 16) | (final_md[9] << 8) | final_md[15];
+    l = static_cast<unsigned long>((final_md[3] << 16) |
+                                   (final_md[9] << 8) | final_md[15]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[4] << 16) | (final_md[10] << 8) | final_md[5];
+    l = static_cast<unsigned long>((final_md[4] << 16) |
+                                   (final_md[10] << 8) | final_md[5]);
     to64(p, l, 4);
     p += 4;
     l = final_md[11];
@@ -251,7 +258,7 @@ static void des_key_spread(uint8_t *spread, const uint8_t *normal) {
     spread[4] = ((normal[3] << 4) | (normal[4] >> 4)) & 0xfe;
     spread[5] = ((normal[4] << 3) | (normal[5] >> 5)) & 0xfe;
     spread[6] = ((normal[5] << 2) | (normal[6] >> 6)) & 0xfe;
-    spread[7] = normal[6] << 1;
+    spread[7] = static_cast<uint8_t>(normal[6] << 1);
     spread[8] = normal[7] & 0xfe;
     spread[9] = ((normal[7] << 7) | (normal[8] >> 1)) & 0xfe;
     spread[10] = ((normal[8] << 6) | (normal[9] >> 2)) & 0xfe;
@@ -259,7 +266,7 @@ static void des_key_spread(uint8_t *spread, const uint8_t *normal) {
     spread[12] = ((normal[10] << 4) | (normal[11] >> 4)) & 0xfe;
     spread[13] = ((normal[11] << 3) | (normal[12] >> 5)) & 0xfe;
     spread[14] = ((normal[12] << 2) | (normal[13] >> 6)) & 0xfe;
-    spread[15] = normal[13] << 1;
+    spread[15] = static_cast<uint8_t>(normal[13] << 1);
     set_odd_parity(spread);
 }
 
@@ -303,7 +310,7 @@ static int pad_and_checksum(uint8_t *data, int len) {
     if (len + npad + 1 >= NEWCAMD_MSG_SIZE - 8)
         return -1;
     DES_random_key(&pad);
-    memcpy(data + len, pad, npad);
+    memcpy(data + len, pad, static_cast<size_t>(npad));
     len += npad;
     data[len] = xor_sum(data + 2, len - 2);
     return len + 1;
@@ -319,20 +326,20 @@ static int newcamd_send_msg(SNewcamdConn *c, const uint8_t *payload,
         return -1;
 
     memset(&buf[2], 0, NEWCAMD_HDR_LEN + 2);
-    memcpy(&buf[NEWCAMD_HDR_LEN + 4], payload, payload_len);
-    buf[NEWCAMD_HDR_LEN + 4 + 1] =
-        (payload[1] & 0xF0) | (((payload_len - 3) >> 8) & 0x0F);
-    buf[NEWCAMD_HDR_LEN + 4 + 2] = (payload_len - 3) & 0xFF;
+    memcpy(&buf[NEWCAMD_HDR_LEN + 4], payload, static_cast<size_t>(payload_len));
+    buf[NEWCAMD_HDR_LEN + 4 + 1] = static_cast<uint8_t>(
+        (payload[1] & 0xF0) | (((payload_len - 3) >> 8) & 0x0F));
+    buf[NEWCAMD_HDR_LEN + 4 + 2] = static_cast<uint8_t>((payload_len - 3) & 0xFF);
 
     int total = payload_len + 4;
-    buf[4] = sid >> 8;
-    buf[5] = sid & 0xFF;
+    buf[4] = static_cast<uint8_t>(sid >> 8);
+    buf[5] = static_cast<uint8_t>(sid & 0xFF);
     total += NEWCAMD_HDR_LEN;
 
     if (use_msg_id) {
         c->msg_id++;
-        buf[2] = c->msg_id >> 8;
-        buf[3] = c->msg_id & 0xFF;
+        buf[2] = static_cast<uint8_t>(c->msg_id >> 8);
+        buf[3] = static_cast<uint8_t>(c->msg_id & 0xFF);
     }
 
     total = pad_and_checksum(buf, total);
@@ -344,11 +351,11 @@ static int newcamd_send_msg(SNewcamdConn *c, const uint8_t *payload,
     memcpy(buf + total, iv, sizeof(iv));
     DES_ede2_cbc_encrypt(buf + 2, buf + 2, total - 2, &c->ks1, &c->ks2,
                          (DES_cblock *)iv, DES_ENCRYPT);
-    total += sizeof(iv);
-    buf[0] = (total - 2) >> 8;
-    buf[1] = (total - 2) & 0xFF;
+    total += static_cast<int>(sizeof(iv));
+    buf[0] = static_cast<uint8_t>((total - 2) >> 8);
+    buf[1] = static_cast<uint8_t>((total - 2) & 0xFF);
 
-    int w = write(c->fd, buf, total);
+    ssize_t w = write(c->fd, buf, static_cast<size_t>(total));
     return (w == total) ? 0 : -1;
 }
 
@@ -382,8 +389,8 @@ static int newcamd_decrypt_in_place(SNewcamdConn *c, uint8_t *wirebuf,
     if (paylen > max_out || payload_off + paylen > enc_end)
         return -1;
     if (out_msg_id)
-        *out_msg_id = (wirebuf[2] << 8) | wirebuf[3];
-    memcpy(out_payload, wirebuf + payload_off, paylen);
+        *out_msg_id = static_cast<uint16_t>((wirebuf[2] << 8) | wirebuf[3]);
+    memcpy(out_payload, wirebuf + payload_off, static_cast<size_t>(paylen));
     return paylen;
 }
 
@@ -437,8 +444,8 @@ static void newcamd_send_login(SNewcamdConn *c) {
     buf[0] = MSG_CLIENT_2_SERVER_LOGIN;
     buf[1] = 0;
     buf[2] = (uint8_t)(userLen + passLen);
-    memcpy(&buf[3], e->user, userLen);
-    memcpy(&buf[3 + userLen], c->crypt_pw, passLen);
+    memcpy(&buf[3], e->user, static_cast<size_t>(userLen));
+    memcpy(&buf[3 + userLen], c->crypt_pw, static_cast<size_t>(passLen));
 
     c->msg_id = 0;
     int rc;
@@ -483,7 +490,7 @@ static void newcamd_handle_card_data(SNewcamdConn *c, const uint8_t *payload,
         newcamd_close_conn(c, "short card_data");
         return;
     }
-    uint16_t caid = ((uint16_t)payload[4] << 8) | payload[5];
+    uint16_t caid = static_cast<uint16_t>((payload[4] << 8) | payload[5]);
     if (caid == 0) {
         LOG("newcamd[%d]: CARD_DATA reports caid=0, rejecting", c->idx);
         newcamd_close_conn(c, "invalid caid");
@@ -649,7 +656,7 @@ static int newcamd_sock_reply(sockets *s) {
             return 0;
         uint8_t rand14[14];
         memcpy(rand14, s->buf, 14);
-        memmove(s->buf, s->buf + 14, s->rlen - 14);
+        memmove(s->buf, s->buf + 14, static_cast<size_t>(s->rlen - 14));
         s->rlen -= 14;
         newcamd_on_login_rand(c, rand14);
         if (s->rlen == 0)
@@ -667,7 +674,8 @@ static int newcamd_sock_reply(sockets *s) {
             break; // wait for more
         if (newcamd_process_one(c, s->buf, body + 2) < 0)
             return 0; // conn closed
-        memmove(s->buf, s->buf + body + 2, s->rlen - (body + 2));
+        memmove(s->buf, s->buf + body + 2,
+                static_cast<size_t>(s->rlen - (body + 2)));
         s->rlen -= (body + 2);
     }
     return 0;
@@ -854,7 +862,7 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
         SPMTCA *ca = pmt->ca[i];
         if (!ca)
             continue;
-        SNewcamdConn *c = conn_for_caid_locked(ca->id);
+        SNewcamdConn *c = conn_for_caid_locked(static_cast<uint16_t>(ca->id));
         if (!c)
             continue;
 
@@ -865,7 +873,7 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
         k->pmt_id = pmt->id;
         k->adapter = ad->id;
         k->ecm_pid = ca->pid;
-        k->sid = pmt->sid;
+        k->sid = static_cast<uint16_t>(pmt->sid);
         k->last_parity = -1;
         k->filter_id = -1;
 
@@ -951,14 +959,14 @@ static void parse_one_endpoint(char *spec) {
     nendpoints++;
 }
 
-void parse_newcamd_opt(char *optarg) {
+void parse_newcamd_opt(char *arg) {
     // host:port:user:pass:deskey[,host:port:user:pass:deskey...]
     char buf[1024];
-    if (strlen(optarg) >= sizeof(buf))
+    if (strlen(arg) >= sizeof(buf))
         LOG("newcamd: --newcamd / MINISAT_NEWCAMD truncated at %zu bytes; "
             "trailing endpoint(s) may be dropped",
             sizeof(buf) - 1);
-    safe_strncpy(buf, optarg);
+    safe_strncpy(buf, arg);
 
     char *p = buf;
     while (p && *p) {

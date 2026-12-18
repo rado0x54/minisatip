@@ -32,6 +32,10 @@
 #include "socketworks.h"
 #include "utils/logging/logging.h"
 
+#ifdef __clang__
+// DVBDBG (dvb_debug.h) uses the GNU ", ##__VA_ARGS__" form
+#pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+#endif
 #include "dvb_handle/dvb_handle.h"
 #include "dvb_handle/dvb_debug.h"
 #include "dvb_em28xx/dvb_em28xx.h"
@@ -266,13 +270,14 @@ void maybe_log_rate(adapter_state *st) {
                     + (now.tv_nsec - st->last_log_ts.tv_nsec) / 1000000L;
     if (elapsed_ms < 1000) return;
 
-    double mbps = (st->bytes_pumped_since_log * 8.0) / 1e6
-                / (elapsed_ms / 1000.0);
+    double elapsed_s = static_cast<double>(elapsed_ms) / 1000.0;
+    double mbps =
+        static_cast<double>(st->bytes_pumped_since_log) * 8.0 / 1e6 / elapsed_s;
     LOG("%s: %.2f Mbit/s aligned, %" PRIu64 " B dropped, %" PRIu64
         " calls in %.2f s | stage_len=%zu locked=%d",
         st->handle ? st->handle->display_name : "?",
         mbps, st->bytes_dropped_since_log, st->calls_since_log,
-        elapsed_ms / 1000.0, st->stage_len, st->ts_locked ? 1 : 0);
+        elapsed_s, st->stage_len, st->ts_locked ? 1 : 0);
 
     st->bytes_pumped_since_log  = 0;
     st->bytes_dropped_since_log = 0;
@@ -476,7 +481,7 @@ int dvb_commit(adapter *ad) { (void)ad; return 0; }
 int dvb_get_signal(adapter *ad) {
     adapter_state *st = state_for(ad);
     if (!st || !st->handle) {
-        ad->status = 0; ad->strength = ad->snr = ad->ber = 0;
+        ad->status = 0; ad->strength = 0; ad->snr = 0; ad->ber = 0;
         return 0;
     }
     dvb_status_t status = {};
@@ -492,7 +497,7 @@ int dvb_get_signal(adapter *ad) {
            status.has_lock    ? 'L' : '-',
            status.cnr_db_x1000 / 1000, abs(status.cnr_db_x1000) % 1000);
     if (rc < 0) {
-        ad->status = 0; ad->strength = ad->snr = ad->ber = 0;
+        ad->status = 0; ad->strength = 0; ad->snr = 0; ad->ber = 0;
         return 0;
     }
     int s = 0;
@@ -826,7 +831,8 @@ void handle_left(const dvb_hotplug_event_t &ev) {
     for (int k = 0; k < n_matched; k++) {
         int fn = matched[k];
         int ai = adapter_find_by_fn(fn);
-        bool was_enabled = (ai >= 0 && a[ai] && a[ai]->enabled);
+        adapter *ad = get_adapter_slot(ai);
+        bool was_enabled = ad && ad->enabled;
         LOG("hotplug: LEFT bus=%u devaddr=%u fn=%d a=%d enabled=%d",
             ev.bus, ev.devaddr, fn, ai, was_enabled);
 
@@ -842,9 +848,9 @@ void handle_left(const dvb_hotplug_event_t &ev) {
              * init_hw mutates it under the same lock, and even if
              * today both paths run on the main event-loop thread we
              * shouldn't rely on that scheduling invariant. */
-            if (ai >= 0 && a[ai]) {
-                std::lock_guard<SMutex> alk(a[ai]->mutex);
-                memset(a[ai]->sys, 0, sizeof(a[ai]->sys));
+            if (ad) {
+                std::lock_guard<SMutex> alk(ad->mutex);
+                memset(ad->sys, 0, sizeof(ad->sys));
             }
             std::lock_guard<SMutex> lk(g_state_mutex);
             if (fn < g_state_count) {

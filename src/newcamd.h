@@ -25,7 +25,7 @@
 #define NEWCAMD_STATE_READY 5
 
 void init_newcamd();
-void parse_newcamd_opt(char *optarg);
+void parse_newcamd_opt(char *arg);
 
 #endif // NEWCAMD_H
 #endif // !DISABLE_NEWCAMD
