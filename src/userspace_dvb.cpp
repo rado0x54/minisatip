@@ -6,7 +6,8 @@
  *
  *   find_userspace_dvb_adapter → dvb_em28xx_discover_all() +
  *                                dvb_dib0700_discover_all() +
- *                                dvb_dvbsky_discover_all()
+ *                                dvb_dvbsky_discover_all() +
+ *                                dvb_cx231xx_discover_all()
  *                              → for each handle, allocate an adapter
  *                                slot and set callbacks (all common,
  *                                dispatch through handle->ops).
@@ -41,6 +42,7 @@
 #include "dvb_em28xx/dvb_em28xx.h"
 #include "dvb_dib0700/dvb_dib0700.h"
 #include "dvb_dvbsky/dvb_dvbsky.h"
+#include "dvb_cx231xx/dvb_cx231xx.h"
 #include "dvb_hotplug/dvb_hotplug.h"
 #include <linuxdvbkpi/firmware_root.h>
 
@@ -542,10 +544,10 @@ int dvb_tune(int aid, transponder *tp) {
     if (!st || !st->handle) return -1;
 
     dvb_tune_params_t p = {};
-    // Unset fields get the defaults init_dvb_parameters() used to apply
     p.delsys       = static_cast<uint32_t>(tp->sys.value_or(SYS_UNDEFINED));
     p.freq_hz      = static_cast<uint32_t>(tp->freq.value_or(0)) * 1000u;
-    p.bandwidth_hz = static_cast<uint32_t>(tp->bw.value_or(8000000));
+    // 0 = engine default: 6 MHz for ATSC/Annex B, else 8 MHz
+    p.bandwidth_hz = static_cast<uint32_t>(tp->bw.value_or(0));
     p.symbol_rate  = static_cast<uint32_t>(tp->sr.value_or(0));
     p.stream_id    = tp->plp_isi.value_or(-1) >= 0 ? *tp->plp_isi : -1;
 
@@ -637,6 +639,8 @@ int scan_bridge_vidpid(dvb_hotplug_bridge_t bridge,
             n = dvb_dib0700_scan_present(entries, MAX_ADAPTERS); break;
         case DVB_HOTPLUG_BRIDGE_DVBSKY:
             n = dvb_dvbsky_scan_present (entries, MAX_ADAPTERS); break;
+        case DVB_HOTPLUG_BRIDGE_CX231XX:
+            n = dvb_cx231xx_scan_present(entries, MAX_ADAPTERS); break;
         default: return -1;
     }
     for (int i = 0; i < n; i++) {
@@ -769,6 +773,9 @@ void *hotplug_worker(void *p) {
         case DVB_HOTPLUG_BRIDGE_DVBSKY:
             n = dvb_dvbsky_open_by_addr (ev.bus, ev.devaddr,
                                          handles, MAX_ADAPTERS); break;
+        case DVB_HOTPLUG_BRIDGE_CX231XX:
+            n = dvb_cx231xx_open_by_addr(ev.bus, ev.devaddr,
+                                         handles, MAX_ADAPTERS); break;
         default: break;
     }
     if (n <= 0) {
@@ -871,11 +878,12 @@ int hotplug_event_action(sockets *ss) {
     return 0;
 }
 
-dvb_hotplug_bridge_t bridge_of_discover(int handle_idx,
-                                        int em_n, int dib_n) {
-    if (handle_idx < em_n)            return DVB_HOTPLUG_BRIDGE_EM28XX;
-    if (handle_idx < em_n + dib_n)    return DVB_HOTPLUG_BRIDGE_DIB0700;
-    return DVB_HOTPLUG_BRIDGE_DVBSKY;
+dvb_hotplug_bridge_t bridge_of_discover(int handle_idx, int em_n, int dib_n,
+                                        int sky_n) {
+    if (handle_idx < em_n)                return DVB_HOTPLUG_BRIDGE_EM28XX;
+    if (handle_idx < em_n + dib_n)        return DVB_HOTPLUG_BRIDGE_DIB0700;
+    if (handle_idx < em_n + dib_n + sky_n) return DVB_HOTPLUG_BRIDGE_DVBSKY;
+    return DVB_HOTPLUG_BRIDGE_CX231XX;
 }
 
 }  // namespace
@@ -907,10 +915,12 @@ void find_userspace_dvb_adapter() {
                                          MAX_ADAPTERS - em_n);
     int sky_n = dvb_dvbsky_discover_all (&handles[em_n + dib_n],
                                          MAX_ADAPTERS - em_n - dib_n);
-    int total = em_n + dib_n + sky_n;
+    int cx_n  = dvb_cx231xx_discover_all(&handles[em_n + dib_n + sky_n],
+                                         MAX_ADAPTERS - em_n - dib_n - sky_n);
+    int total = em_n + dib_n + sky_n + cx_n;
 
     for (int k = 0; k < total; k++) {
-        dvb_hotplug_bridge_t b = bridge_of_discover(k, em_n, dib_n);
+        dvb_hotplug_bridge_t b = bridge_of_discover(k, em_n, dib_n, sky_n);
         uint16_t vid = 0, pid = 0;
         if (scan_bridge_vidpid(b, handles[k]->bus_number,
                                   handles[k]->device_address,
@@ -1001,6 +1011,7 @@ void userspace_dvb_shutdown(void) {
     if (hotplug_pipe_rd >= 0) { close(hotplug_pipe_rd); hotplug_pipe_rd = -1; }
     /* Reverse order of discovery — same convention as the rest of
      * the stack. */
+    dvb_cx231xx_shutdown();
     dvb_dvbsky_shutdown();
     dvb_dib0700_shutdown();
     dvb_em28xx_shutdown();
