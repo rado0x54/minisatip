@@ -24,6 +24,8 @@
 #include "utils/logging/logging.h"
 #include "utils/ticks.h"
 
+#include <atomic>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +76,8 @@ typedef struct struct_newcamd_pending {
 typedef struct struct_newcamd_conn {
     int idx;
     int enabled;
-    int state;
+    // Written on the socket thread, read by the adapter threads' ECM path
+    std::atomic<int> state;
     int endpoint_idx;
     int sock_id;
     int fd;
@@ -87,8 +90,8 @@ typedef struct struct_newcamd_conn {
     // (set_login_key, set_session_key) and read by the AD0 thread inside
     // newcamd_send_msg. Ordering invariant: state advances to READY *after*
     // the session key is installed, and ECM filters that drive AD0 sends
-    // are only installed when state == READY (see ca_add_pmt). No lock
-    // required as long as that invariant holds.
+    // are only installed when state == READY (see ca_add_pmt). The atomic
+    // state store publishes the keys to the thread that reads READY.
     DES_key_schedule ks1, ks2;
     SNewcamdPending pending[MAX_NEWCAMD_PENDING];
     uint8_t rxbuf[NEWCAMD_MSG_SIZE * 2];
@@ -540,7 +543,7 @@ static int newcamd_process_one(SNewcamdConn *c, uint8_t *wirebuf, int wirelen) {
         newcamd_decrypt_in_place(c, wirebuf, wirelen, payload, sizeof(payload),
                                   &msg_id);
     if (plen < 1) {
-        LOG("newcamd[%d]: decrypt failed (state=%d, wire=%d)", c->idx, c->state,
+        LOG("newcamd[%d]: decrypt failed (state=%d, wire=%d)", c->idx, c->state.load(),
             wirelen);
         newcamd_close_conn(c, "bad packet");
         return -1;
@@ -577,7 +580,8 @@ static int newcamd_process_one(SNewcamdConn *c, uint8_t *wirebuf, int wirelen) {
         }
         break;
     default:
-        LOG("newcamd[%d]: unexpected packet in state %d", c->idx, c->state);
+        LOG("newcamd[%d]: unexpected packet in state %d", c->idx,
+            c->state.load());
         break;
     }
     // Any close path inside the switch (login NAK, missing CARD_DATA,
@@ -775,6 +779,7 @@ static int newcamd_ecm_cb(int filter_id, void *buf_v, int len, void *opaque) {
 }
 
 static SNewcamdPmtKey *alloc_pmt_key() {
+    std::lock_guard<SMutex> lock(conns_mutex);
     for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
         if (!pmt_keys[i]) {
             pmt_keys[i] = (SNewcamdPmtKey *)calloc(1, sizeof(SNewcamdPmtKey));
@@ -786,18 +791,20 @@ static SNewcamdPmtKey *alloc_pmt_key() {
 static void free_pmt_key(SNewcamdPmtKey *k) {
     if (!k)
         return;
-    if (k->filter_id >= 0) {
-        if (k->conn_idx >= 0 && k->conn_idx < nconns && conns[k->conn_idx]) {
-            std::lock_guard<SMutex> lock(conns_mutex);
+    // pmt_keys[] is shared by all adapter threads: unlink under the lock
+    {
+        std::lock_guard<SMutex> lock(conns_mutex);
+        if (k->filter_id >= 0 && k->conn_idx >= 0 && k->conn_idx < nconns &&
+            conns[k->conn_idx])
             clear_pending_for_filter(conns[k->conn_idx], k->filter_id);
-        }
-        del_filter(k->filter_id);
+        for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
+            if (pmt_keys[i] == k) {
+                pmt_keys[i] = NULL;
+                break;
+            }
     }
-    for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
-        if (pmt_keys[i] == k) {
-            pmt_keys[i] = NULL;
-            break;
-        }
+    if (k->filter_id >= 0)
+        del_filter(k->filter_id);
     free(k);
 }
 
@@ -988,7 +995,7 @@ void init_newcamd() {
 
     nconns = 0;
     for (int i = 0; i < nendpoints; i++) {
-        SNewcamdConn *c = (SNewcamdConn *)calloc(1, sizeof(SNewcamdConn));
+        SNewcamdConn *c = new (std::nothrow) SNewcamdConn();
         if (!c)
             break;
         c->idx = nconns;

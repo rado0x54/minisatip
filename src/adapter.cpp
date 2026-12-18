@@ -82,7 +82,10 @@ int adapter_register(adapter *ad) {
     std::lock_guard<SMutex> lock(a_mutex);
     for (size_t i = 0; i < a.size(); i++) {
         if (!a[i]) {
-            a[i] = ad;
+            // Hotplug fills slots while other threads read a[] unlocked:
+            // publish the fully set up adapter with a release store.
+            std::atomic_ref<adapter *>(a[i]).store(ad,
+                                                   std::memory_order_release);
             return static_cast<int>(i);
         }
     }
