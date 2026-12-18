@@ -82,8 +82,8 @@ int adapter_register(adapter *ad) {
     std::lock_guard<SMutex> lock(a_mutex);
     for (size_t i = 0; i < a.size(); i++) {
         if (!a[i]) {
-            // Hotplug fills slots while other threads read a[] unlocked:
-            // publish the fully set up adapter with a release store.
+            // Hotplug fills slots at runtime: release store, read back by
+            // get_adapter_slot(); upstream's direct a[i] reads stay plain.
             std::atomic_ref<adapter *>(a[i]).store(ad,
                                                    std::memory_order_release);
             return static_cast<int>(i);

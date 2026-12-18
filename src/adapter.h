@@ -266,7 +266,9 @@ void adapter_commit(adapter *ad);
 inline adapter *get_adapter_slot(int aid) {
     if (aid < 0 || aid >= MAX_ADAPTERS)
         return nullptr;
-    return a[static_cast<size_t>(aid)];
+    // Pairs with adapter_register()'s release store (USB hotplug)
+    return std::atomic_ref<adapter *>(a[static_cast<size_t>(aid)])
+        .load(std::memory_order_acquire);
 }
 inline adapter *get_adapter_nw(int aid) {
     adapter *ad = get_adapter_slot(aid);
