@@ -118,13 +118,13 @@ jobs:
       - name: Build libdvbcsa (with ICAM) from source
         run: |
           set -eux
-          # catalinii/libdvbcsa carries the ICAM extension that
-          # minisatip's src/csa.cpp probes for via a weak symbol.
+          # oe-mirrors/libdvbcsa (the fork upstream minisatip points to)
+          # carries the ICAM extension src/csa.cpp probes for via a weak symbol.
           # Building from source on all platforms gives both the ICAM
           # symbol and a guaranteed libdvbcsa.a — the apt package on
           # Linux may not always ship the static archive, and the brew
           # formula on macOS doesn't carry the ICAM extension either.
-          git clone --depth 1 https://github.com/catalinii/libdvbcsa.git libdvbcsa-src
+          git clone --depth 1 https://github.com/oe-mirrors/libdvbcsa.git libdvbcsa-src
           cd libdvbcsa-src
           autoreconf -fi
           ./configure \
