@@ -808,18 +808,20 @@ static void free_pmt_key(SNewcamdPmtKey *k) {
     free(k);
 }
 
-static bool is_our_pmt_key(const void *p) {
-    if (!p)
-        return false;
+// newcamd keeps its own PMT -> key map and never uses pmt->opaque,
+// which dvbapi owns (it casts any non-null opaque to its SKey).
+static SNewcamdPmtKey *find_pmt_key_locked(int pmt_id) {
     for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
-        if (pmt_keys[i] == p)
-            return true;
-    return false;
+        if (pmt_keys[i] && pmt_keys[i]->pmt_id == pmt_id)
+            return pmt_keys[i];
+    return NULL;
 }
 
-// A PMT update (new version) keeps the key while its ECM pid is still
-// listed for the key's CAID; otherwise the key is dropped and rebuilt.
-static bool pmt_update_keeps_key(SPMT *pmt, SNewcamdPmtKey *k) {
+// A re-add (e.g. a PMT update) keeps the key while it still matches the
+// program and its ECM pid is listed for the key's CAID.
+static bool pmt_keeps_key_locked(adapter *ad, SPMT *pmt, SNewcamdPmtKey *k) {
+    if (k->adapter != ad->id || k->sid != pmt->sid)
+        return false;
     SNewcamdConn *c = (k->conn_idx >= 0 && k->conn_idx < nconns)
                           ? conns[k->conn_idx]
                           : NULL;
@@ -837,33 +839,32 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
     if (nconns == 0)
         return TABLES_RESULT_ERROR_NORETRY;
 
-    if (pmt->opaque) {
-        SNewcamdPmtKey *k = (SNewcamdPmtKey *)pmt->opaque;
-        bool ours, keep = false;
-        {
-            std::lock_guard<SMutex> lock(conns_mutex);
-            ours = is_our_pmt_key(k);
-            if (ours)
-                keep = pmt_update_keeps_key(pmt, k);
-        }
-        // pmt->opaque is shared with dvbapi: stand down if someone else
-        // claimed this PMT, so del_pmt doesn't free the wrong object.
-        if (!ours)
-            return TABLES_RESULT_ERROR_NORETRY;
-        if (keep) {
-            LOG("newcamd: ca_add_pmt pmt=%d %s, keeping ecm_pid=%d", pmt->id,
-                update ? "update" : "re-add", k->ecm_pid);
-            return TABLES_RESULT_OK;
-        }
-        LOG("newcamd: ca_add_pmt pmt=%d ECM pid %d no longer listed, "
-            "rebuilding", pmt->id, k->ecm_pid);
+    SNewcamdPmtKey *k;
+    bool keep = false;
+    {
+        std::lock_guard<SMutex> lock(conns_mutex);
+        k = find_pmt_key_locked(pmt->id);
+        if (k)
+            keep = pmt_keeps_key_locked(ad, pmt, k);
+    }
+    if (k && keep) {
+        LOG("newcamd: ca_add_pmt pmt=%d %s, keeping ecm_pid=%d", pmt->id,
+            update ? "update" : "re-add", k->ecm_pid);
+        return TABLES_RESULT_OK;
+    }
+    if (k) {
+        LOG("newcamd: ca_add_pmt pmt=%d key no longer matches, rebuilding",
+            pmt->id);
         free_pmt_key(k);
-        pmt->opaque = NULL;
+    } else {
+        // One descrambler per PMT: a set opaque means dvbapi has it.
+        std::lock_guard<SMutex> plock(pmt->mutex);
+        if (pmt->opaque)
+            return TABLES_RESULT_ERROR_NORETRY;
     }
 
     // A PMT may list several CAIDs across providers; we pick the first one
     // we have a configured reader for and wire up a single decode for it.
-    // pmt->opaque is a single slot, so it's one decode per PMT regardless.
     std::lock_guard<SMutex> lock(conns_mutex);
     for (int i = 0; i < pmt->caids; i++) {
         SPMTCA *ca = pmt->ca[i];
@@ -873,7 +874,7 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
         if (!c)
             continue;
 
-        SNewcamdPmtKey *k = alloc_pmt_key();
+        k = alloc_pmt_key();
         if (!k)
             return TABLES_RESULT_ERROR_NORETRY;
         k->conn_idx = c->idx;
@@ -892,7 +893,6 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
             free_pmt_key(k);
             return TABLES_RESULT_ERROR_NORETRY;
         }
-        pmt->opaque = k;
         LOG("newcamd[%d]: ca_add_pmt pmt=%d caid=%04X sid=%04X ecm_pid=%d",
             c->idx, pmt->id, ca->id, pmt->sid, ca->pid);
         return TABLES_RESULT_OK;
@@ -906,11 +906,14 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
 
 static int newcamd_ca_del_pmt(adapter *ad, SPMT *pmt) {
     (void)ad;
-    SNewcamdPmtKey *k = (SNewcamdPmtKey *)pmt->opaque;
+    SNewcamdPmtKey *k;
+    {
+        std::lock_guard<SMutex> lock(conns_mutex);
+        k = find_pmt_key_locked(pmt->id);
+    }
     if (k) {
         LOG("newcamd: ca_del_pmt pmt=%d", pmt->id);
         free_pmt_key(k);
-        pmt->opaque = NULL;
     }
     return TABLES_RESULT_OK;
 }
