@@ -2,6 +2,7 @@
 #define PMT_H
 #include "adapter.h"
 #include "dvb.h"
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #define CA_ALGO_DES 1
 #define CA_ALGO_AES128_ECB 2
 #define CA_ALGO_AES128_CBC 3
+#define CA_ALGO_DVBCSA_ICAM 4
 
 #define MAX_PMT 25600
 #define MAX_CW 200
@@ -81,12 +83,12 @@ typedef struct struct_cw {
     int64_t time, expiry;
     void *key;
     int algo;
-    int16_t pmt;
+    int pmt;
     SCW_op *op;
-    char adapter;
-    char parity;
-    char cw_len;
-    int16_t id;
+    int adapter;
+    int parity;
+    uint8_t cw_len;
+    int id;
     int64_t set_time;
     void *opaque;
 } SCW;
@@ -103,17 +105,15 @@ typedef struct descriptor {
 
     bool is_ca_descriptor() const { return this->type == 0x09; }
 
-    uint16_t get_ca_descriptor_caid() const {
-        return (data[0] * 256) + data[1];
-    }
+    int get_ca_descriptor_caid() const { return (data[0] * 256) + data[1]; }
 
-    uint16_t get_ca_descriptor_capid() const {
+    int get_ca_descriptor_capid() const {
         return (data[2] & 0x1F) * 256 + data[3];
     }
 } descriptor_t;
 
 typedef struct struct_stream_pid {
-    int type;
+    uint8_t type;
     int pid;
     bool is_audio;
     bool is_video;
@@ -123,12 +123,13 @@ typedef struct struct_stream_pid {
 typedef struct struct_pmt_ca {
     int id;
     int pid;
-    int private_data_len;
-    uint8_t private_data[];
+    std::vector<uint8_t> private_data;
 } SPMTCA;
 
 typedef struct struct_pmt {
-    char enabled;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> allocated{false};
+    SMutex mutex;
     int sid;
     int pid;
     int pcr_pid;
@@ -139,21 +140,48 @@ typedef struct struct_pmt {
     std::vector<descriptor_t> descriptors;
     std::vector<SStreamPid> stream_pids;
     int id;
-    int blen;
-    int ca_mask, disabled_ca_mask;
+    size_t blen;
+    // Sent to that CA; cleared to force a re-send on new descriptors.
+    int ca_mask;
+    int disabled_ca_mask;
+    // Held by that CA, told on stop; cleared with the registration.
+    // Writers take the PMT lock; a stale read delays one cycle.
+    int ca_registered_mask;
     SPMT_batch *batch;
-    int8_t parity, update_cw;
-    uint64_t last_update_cw;
-    int16_t master_pmt; //  the pmt that contains the same pids as this PMT
-    SCW *cw;
+    std::vector<SPMT_batch> batch_buffer; // storage behind batch
+    // Set on the adapter thread, read from send_cw() on dvbapi/ca threads.
+    std::atomic<int8_t> parity, update_cw;
+    int64_t last_update_cw;
+    // For CA watchdogs: last batch decrypted with a verified CW and last
+    // scrambled packet. Owned by the adapter thread.
+    int64_t last_decrypt_ok, last_scrambled_pkt;
+    // Start and size of the current run of batches dropped for lack of a CW.
+    int64_t undecrypted_since;
+    size_t undecrypted_pkts;
+    // Active key: stored on the adapter thread, loaded from dvbapi/ca threads.
+    std::atomic<SCW *> cw{nullptr};
     SPid *p;
     char provider[50], name[50];
+    // Real SDT data for this service, emitted into the generated DDCI SDT.
+    // Atomics: written on the owning thread, read holding d->mutex.
+    std::atomic<bool> has_sdt{false};
+    std::atomic<uint8_t> sdt_service_type{0};
+    std::atomic<uint8_t> sdt_running_status{0}, sdt_ca_mode{0};
+    std::atomic<uint8_t> sdt_eit_schedule{0}, sdt_eit_pf{0};
+    std::atomic<int> sdt_tsid{0}, sdt_onid{0};
     void *opaque;
     char state; // PMT state (PMT_STOPPED, PMT_STARTING, PMT_RUNNING,
                 // PMT_STOPPING)
+    char best;  // elected into the active set this election
     int filter;
     int64_t start_time;
     std::unordered_map<uint64_t, int> *global_start, *local_start;
+    struct_pmt() = default;
+    ~struct_pmt();
+    struct_pmt(const struct_pmt &) = delete;
+    struct_pmt &operator=(const struct_pmt &) = delete;
+    struct_pmt(struct_pmt &&) = delete;
+    struct_pmt &operator=(struct_pmt &&) = delete;
 } SPMT;
 
 // filters can be setup for specific pids and masks
@@ -167,53 +195,65 @@ typedef struct struct_pmt {
 // later time with timeout or close callbacks
 
 typedef struct struct_filter {
-    char enabled;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> allocated{false};
     int id;
     int pid;
     int adapter;
     void *opaque;
-    int len, mask_len;
+    int len;
+    std::atomic<int> mask_len{0};
     int pos;
-    char match;
+    bool match;
     filter_function callback;
     unsigned char filter[FILTER_SIZE];
     unsigned char mask[FILTER_SIZE];
     unsigned char data[FILTER_PACKET_SIZE + 2];
-    int flags;
-    int next_filter, master_filter;
+    std::atomic<int> flags{0};
+    std::atomic<int> next_filter{-1}, master_filter{-1};
 } SFilter;
 
 int register_algo(SCW_op *o);
+SCW_op *get_op_for_algo(int algo);
+void init_algo_csa();
 int send_cw(int pmt_id, int algo, int parity, uint8_t *cw, uint8_t *iv,
             int64_t expiry, void *opaque);
 
-extern int npmts;
-static inline SPMT *get_pmt(int id) {
-    extern SPMT *pmts[];
+constexpr size_t PMTS_BUCKETS =
+    (MAX_PMT + kSegmentBucketSize - 1) / kSegmentBucketSize;
+constexpr size_t FILTERS_BUCKETS =
+    (MAX_FILTERS + kSegmentBucketSize - 1) / kSegmentBucketSize;
+extern SegmentedPool<SPMT *, PMTS_BUCKETS> pmts;
+extern SegmentedPool<SFilter *, FILTERS_BUCKETS, MAX_FILTERS> filters;
 
-    if (id < 0 || id >= npmts || !pmts[id] || !pmts[id]->enabled)
+static inline SPMT *get_pmt(int id) {
+    if (id < 0 || (size_t)id >= pmts.size())
         //		LOG_AND_RETURN(NULL, "PMT not found for id %d", id);
         return NULL;
-    return pmts[id];
+    SPMT *pmt = pmts[static_cast<size_t>(id)];
+    if (!pmt || !pmt->enabled)
+        return NULL;
+    return pmt;
 }
 
 static inline SFilter *get_filter(int id) {
-    extern SFilter *filters[];
-    return (id >= 0 && id < MAX_FILTERS && filters[id] && filters[id]->enabled)
-               ? filters[id]
-               : NULL;
+    if (id < 0 || id >= MAX_FILTERS)
+        return NULL;
+    SFilter *f = filters[static_cast<size_t>(id)];
+    return (f && f->enabled) ? f : NULL;
 }
 int process_pmt(int filter, unsigned char *b, int len, void *opaque);
+int process_sdt(int filter, unsigned char *sdt, int len, void *opaque);
 void pmt_pid_del(adapter *ad, int pid);
-void pmt_pid_add(adapter *ad, int pid, int existing);
+void pmt_pid_add(adapter *ad, int pid);
+void pmt_pid_updated_pids(adapter *ad);
 int pmt_init_device(
     adapter *ad); // will call action[CA_INIT_DEVICE] for the adapter if CA is
                   // registered for it in adapter_mask,
 // if the call succeds, the PMTs will be sent to that CA for that adapter
 int pmt_close_device(adapter *ad);
 int pmt_init();
-int pmt_destroy();
-void start_pmt(SPMT *pmt, adapter *ad);
+void start_pmt(SPMT *pmt);
 int pmt_init_device(adapter *ad);
 int tables_tune(adapter *ad);
 int pmt_tune(adapter *ad);
@@ -227,21 +267,19 @@ int set_filter_flags(int id, int flags);
 int set_filter_opaque(int id, void *opaque);
 int get_pid_filter(int aid, int pid);
 int assemble_packet(SFilter *f, uint8_t *b);
-void disable_cw(int master_pmt);
-void expire_cw_for_pmt(int master_pmt, int parity, int64_t min_expiry);
-int pmt_add(int adapter, int sid, int pmt_pid);
-int test_decrypt_packet(SCW *cw, SPMT_batch *start, int len);
+void disable_cw(int pmt_id);
+void expire_cw_for_pmt(int pmt_id, int parity, int64_t min_expiry);
+int pmt_add(int aid, int sid, int pmt_pid);
+SPMT *get_all_pmt_for_sid(int aid, int sid);
+int test_decrypt_packet(SCW *cw, SPMT_batch *start, size_t len);
 void init_algo();
 void update_cw(SPMT *pmt);
 int pmt_decrypt_stream(adapter *ad);
 int wait_pusi(adapter *ad, int len);
-int pmt_add_ca_descriptor(SPMT *pmt, uint8_t *buf, int sca_id);
-void free_filters();
+int pmt_add_ca_descriptor(SPMT *pmt, uint8_t *buf, int buf_len, int sca_id);
 void stop_pmt(SPMT *pmt, adapter *ad);
-int pmt_add_stream_pid(SPMT *pmt, int pid, int type, bool is_audio,
-                       bool is_video);
+size_t pmt_add_stream_pid(SPMT *pmt, int pid, uint8_t type, bool is_audio,
+                          bool is_video);
 void emulate_add_all_pids(adapter *ad);
-void pmt_add_caid(SPMT *pmt, uint16_t caid, uint16_t capid, uint8_t *data,
-                  int len);
-void free_all_pmts();
+void pmt_add_caid(SPMT *pmt, int caid, int capid, uint8_t *data, int len);
 #endif

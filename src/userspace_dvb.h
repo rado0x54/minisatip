@@ -12,7 +12,7 @@
 
 #include "adapter.h"
 
-void find_userspace_dvb_adapter(adapter **a);
+void find_userspace_dvb_adapter();
 void userspace_dvb_shutdown(void);
 
 #endif

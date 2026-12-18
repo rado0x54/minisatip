@@ -10,10 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04']
+        image: ['debian:13', 'ubuntu:24.04', 'ubuntu:26.04']
     container: ${{ matrix.image }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: '0'
 
@@ -24,7 +24,7 @@ jobs:
 
     - name: Build all disabled
       run: |
-        rm -rf build;cmake -B build . -DLINUXDVB=OFF  && (cd build && make)
+        rm -rf build;cmake -B build . -DLINUXDVB=OFF -DDEV_WARNINGS=ON && (cd build && make)
 
     - name: Install additional build dependencies
       run: |
@@ -35,13 +35,13 @@ jobs:
 
     - name: Build all enabled
       run: |
-       rm -rf build;cmake -B build . -DHDHOMERUN=ON  && (cd build && make)
+       rm -rf build;cmake -B build . -DHDHOMERUN=ON -DDEV_WARNINGS=ON && (cd build && make)
 
     - name: Build clang
       run: |
-       rm -rf build;CXX=/usr/bin/clang++ cmake -B build -DHDHOMERUN=ON && (cd build && make)
+       rm -rf build;CXX=/usr/bin/clang++ cmake -B build -DHDHOMERUN=ON -DDEV_WARNINGS=ON && (cd build && make)
 
     - name: Build without libssl-dev
       run: |
        apt-get -y remove --purge libssl-dev
-       rm -rf build;cmake -B build . -DHDHOMERUN=ON  && (cd build && make)
+       rm -rf build;cmake -B build . -DHDHOMERUN=ON -DDEV_WARNINGS=ON && (cd build && make)

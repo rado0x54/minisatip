@@ -11,7 +11,8 @@ typedef int (*http_client_action)(void *s, int len, void *opaque,
                                   struct struct_http_client *h);
 
 typedef struct struct_http_client {
-    char enabled;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> allocated{false};
     SMutex mutex;
     int state;
     http_client_action action;
@@ -22,11 +23,16 @@ typedef struct struct_http_client {
     int id;
 } Shttp_client;
 
-#define get_httpc(i)                                                           \
-    ((i >= 0 && i < MAX_HTTPC && httpc[i] && httpc[i]->enabled) ? httpc[i]     \
-                                                                : NULL)
+constexpr size_t HTTPC_BUCKETS =
+    (MAX_HTTPC + kSegmentBucketSize - 1) / kSegmentBucketSize;
+extern SegmentedPool<Shttp_client *, HTTPC_BUCKETS, MAX_HTTPC> httpc;
 
-extern Shttp_client *httpc[MAX_HTTPC];
+static inline Shttp_client *get_httpc(int i) {
+    if (i < 0 || i >= MAX_HTTPC)
+        return NULL;
+    Shttp_client *h = httpc[static_cast<size_t>(i)];
+    return (h && h->enabled) ? h : NULL;
+}
 
 int http_client(char *url, void *callback, void *opaque);
 int http_client_add();

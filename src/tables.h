@@ -6,6 +6,8 @@
 #include "adapter.h"
 #include "pmt.h"
 
+#include <atomic>
+
 #define MAX_CA 8
 
 #define TABLES_RESULT_OK 0
@@ -16,15 +18,15 @@
 #define TABLES_CHANNEL_DECRYPTED 2
 
 typedef int (*ca_pmt_action)(adapter *ad, SPMT *pmt);
+typedef int (*ca_pmt_add_action)(adapter *ad, SPMT *pmt, int update);
 typedef int (*ca_pid_action)(adapter *ad, SPMT *pmt, int pid);
 typedef int (*ca_device_action)(adapter *ad);
-typedef int (*ca_close_action)();
 
 typedef struct struct_CA_op {
     ca_pid_action ca_add_pid, ca_del_pid;
-    ca_pmt_action ca_add_pmt, ca_del_pmt;
+    ca_pmt_add_action ca_add_pmt;
+    ca_pmt_action ca_del_pmt;
     ca_device_action ca_init_dev, ca_close_dev, ca_ts;
-    ca_close_action ca_close_ca;
 } SCA_op;
 
 typedef struct struct_CA_AD {
@@ -34,19 +36,23 @@ typedef struct struct_CA_AD {
 } SCA_AD;
 
 typedef struct struct_CA {
-    uint8_t enabled;
-    SCA_op *op;
+    std::atomic<uint8_t> enabled; // set last, the adapter threads read ca[]
+    // Written once per generation in add_ca(), read lock-free by send/close.
+    std::atomic<SCA_op *> op;
     int id;
     SCA_AD ad_info[MAX_ADAPTERS];
 } SCA;
 int add_ca(SCA_op *op);
 void del_ca(SCA_op *op);
+void tables_clear_pmt_ca_masks(SPMT *pmt, int mask, int clear_disabled);
+// Counts mask teardowns; only touch with the PMT lock held.
+// Sends capture it to skip a set made stale by a teardown.
+extern std::atomic<uint32_t> ca_teardown_epoch;
 void add_caid_mask(int ica, int aid, int caid, int mask);
 void init_ca_device(SCA *c); //  calls table_init_device for all the devices
 int tables_init_device(adapter *ad);
 int tables_close_device(adapter *ad);
 int tables_init();
-int tables_destroy();
 void tables_add_pid(adapter *ad, SPMT *pmt, int pid);
 void tables_del_pid(adapter *ad, SPMT *pmt, int pid);
 int send_pmt_to_cas(adapter *ad, SPMT *pmt);

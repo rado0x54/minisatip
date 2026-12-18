@@ -3,6 +3,7 @@
 
 #include "dvb.h"
 #include "socketworks.h"
+#include <atomic>
 #include <string>
 #include <sys/socket.h>
 
@@ -26,10 +27,13 @@
 #define TCP_MAX_IOV 1008 // TCP_MAX_PACK * X < 1024
 
 typedef struct struct_streams {
-    char enabled;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> allocated{false};
     SMutex mutex;
     int sid; // socket - <0 for invalid/not used, 0 for end of the list
-    int adapter;
+    int id;  // stream index in streams_pool[], set by obtain()
+    // process_dmx() reads it without the stream lock
+    std::atomic<int> adapter;
     USockAddr sa; // remote address - set on accept or recvfrom on udp sockets
     int sock;     // remote tcp socket (http, rtsp)
     int rsock; // return socket handle, for rtsp over tcp, rtsp over udp or http
@@ -39,19 +43,20 @@ typedef struct struct_streams {
     std::string srt_streamid; // SRT stream ID for caller/listener correlation
     int type;
     int len;
-    uint16_t seq; // rtp seq id
-    int ssrc;     // rtp seq id
+    std::atomic<uint16_t> seq; // rtp seq id, read_rtsp() reads it unlocked
+    int ssrc;                  // rtp seq id
     int64_t wtime;
-    int64_t rtime; // stream timeout
+    std::atomic<int64_t> rtime; // stream timeout, read_rtsp() sets it unlocked
     int64_t rtcp_wtime;
     int64_t last_init_hw;
     int do_play;
     int start_streaming;
     transponder tp;
-    std::string apids, dpids, pids, x_pmt;
     uint32_t sp, sb;
     int timeout;
     char useragent[40];
+    // Pending RTSP error body ("Out-of-Range: ..."/"No-More: ...").
+    std::string rtsp_error;
 } streams;
 
 #ifdef DISABLE_SRT
@@ -70,11 +75,13 @@ typedef struct struct_rtp_prop {
 
 streams *get_stream(int i);
 
-char *describe_streams(sockets *s, char *req, char *sbuf, int size);
-streams *setup_stream(char *str, sockets *s);
+char *describe_streams(sockets *s, std::string_view req, char *sbuf, int size);
+streams *setup_stream(std::string_view str, sockets *s);
 int start_play(streams *sid, sockets *s);
-int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp);
+int decode_transport(sockets *s, std::string_view arg, char *default_rtp,
+                     int start_rtp);
 int streams_add();
+int streams_full();
 int read_dmx(sockets *s);
 int stream_timeout(sockets *s);
 int close_streams_for_adapter(int ad, int except);
@@ -96,11 +103,17 @@ int calculate_bw(sockets *s);
 #endif
 
 #define get_sid(a) get_sid1(a, __FILE__, __LINE__)
-#define get_sid_nw(i)                                                          \
-    ((i >= 0 && i < MAX_STREAMS && st[i] && st[i]->enabled) ? st[i] : NULL)
 
-extern streams *st[MAX_STREAMS];
-extern SMutex st_mutex;
+constexpr size_t STREAMS_BUCKETS =
+    (MAX_STREAMS + kSegmentBucketSize - 1) / kSegmentBucketSize;
+extern SegmentedPool<streams *, STREAMS_BUCKETS> streams_pool;
+
+static inline streams *get_sid_nw(int i) {
+    if (i < 0 || i >= MAX_STREAMS)
+        return NULL;
+    streams *sid = streams_pool[static_cast<size_t>(i)];
+    return (sid && sid->enabled) ? sid : NULL;
+}
 
 extern int64_t c_tbw, c_bw, c_bw_dmx;
 extern uint32_t c_reads, c_writes, c_failed_writes;

@@ -33,6 +33,8 @@
 #include "utils/ticks.h"
 
 #include <algorithm>
+#include <ranges>
+#include <span>
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -58,9 +60,7 @@
 #define DEFAULT_LOG LOG_PMT
 
 uint16_t EMU_PIDS_ALL_ENFORCED_PIDS_LIST[] = {0, 1, 16, 17, 18, 20, 21};
-SPMT *pmts[MAX_PMT];
-SMutex pmts_mutex;
-int npmts;
+SegmentedPool<SPMT *, PMTS_BUCKETS> pmts;
 
 #define MAX_OPS 10
 _SCW_op ops[MAX_OPS];
@@ -69,18 +69,18 @@ SCW *cws[MAX_CW];
 SMutex cws_mutex;
 int ncws;
 
-SFilter *filters[MAX_FILTERS];
+SegmentedPool<SFilter *, FILTERS_BUCKETS, MAX_FILTERS> filters;
 SMutex filters_mutex;
-int nfilters;
 
 const char *listmgmt_str[] = {"CLM_MORE", "CLM_FIRST", "CLM_LAST",
                               "CLM_ONLY", "CLM_ADD",   "CLM_UPDATE"};
 
 static inline SPMT *get_pmt_for_existing_pid(SPid *p) {
     SPMT *pmt = NULL;
-    if (p && p->pmt >= 0 && p->pmt < npmts && pmts[p->pmt] &&
-        pmts[p->pmt]->enabled) {
-        pmt = pmts[p->pmt];
+    if (p && p->pmt >= 0 && p->pmt < (int)pmts.size()) {
+        SPMT *cand = pmts[static_cast<size_t>(p->pmt)];
+        if (cand && cand->enabled)
+            pmt = cand;
     }
     return pmt;
 }
@@ -126,7 +126,7 @@ mark_padding_header(uint8_t *b) { // Generate a clean packet without any payload
         for (i = 0; i + payload < 188; i++)
             b[payload + i] = 0xFF;
 
-        b[4] = i + payload - 5;
+        b[4] = static_cast<uint8_t>(i + payload - 5);
 
         if (payload < 5) {
             b[5] = 0; // Set clean Adaptation field header
@@ -153,7 +153,7 @@ mark_pcr_only(uint8_t *b) { // Generate a clean packet with only the Adaptation
     }
 
     // Convert the Payload Data in Adaptation Stuffing
-    int i;
+    uint8_t i;
     int payload = get_adaptation_len(b);
     for (i = 0; i + payload < 188; i++)
         b[payload + i] = 0xFF;
@@ -189,18 +189,19 @@ void init_algo_csa();
 #ifndef DISABLE_DVBCA
 void init_algo_aes();
 #endif
+void init_hw_descrambler();
 
 typedef void (*type_algo_init_func)();
 
 // software decryption should be last, use first hardware
-type_algo_init_func algo_init_func[] = {
+type_algo_init_func algo_init_func[] = {&init_hw_descrambler,
 #ifndef DISABLE_DVBCSA
-    &init_algo_csa,
+                                        &init_algo_csa,
 #endif
 #ifndef DISABLE_DVBCA
-    &init_algo_aes,
+                                        &init_algo_aes,
 #endif
-    NULL};
+                                        NULL};
 
 void init_algo() {
     int i;
@@ -226,18 +227,15 @@ int get_mask_len(uint8_t *filter, int l) {
 }
 
 void dump_filters(int aid) {
-    int i;
-    for (i = 0; i < nfilters; i++)
-        if (filters[i] && filters[i]->enabled)
+    for (SFilter *f : filters)
+        if (f->adapter == aid)
             LOG("filter %d A: %d: pid %d, master %d, next %d, flags %d, "
                 "mask_len %d, "
                 "filter -> %02X %02X %02X %02X, mask ->%02X %02X %02X %02x",
-                filters[i]->id, filters[i]->adapter, filters[i]->pid,
-                filters[i]->master_filter, filters[i]->next_filter,
-                filters[i]->flags, filters[i]->mask_len, filters[i]->filter[0],
-                filters[i]->filter[1], filters[i]->filter[2],
-                filters[i]->filter[3], filters[i]->mask[0], filters[i]->mask[1],
-                filters[i]->mask[2], filters[i]->mask[3]);
+                f->id, f->adapter, f->pid, f->master_filter.load(),
+                f->next_filter.load(), f->flags.load(), f->mask_len.load(),
+                f->filter[0], f->filter[1], f->filter[2], f->filter[3],
+                f->mask[0], f->mask[1], f->mask[2], f->mask[3]);
 }
 
 void reset_filter_data(SFilter *f) {
@@ -248,6 +246,9 @@ void reset_filter_data(SFilter *f) {
     memset(f->data, 0, FILTER_PACKET_SIZE);
 }
 
+// Flag logic without get/locks: caller holds filters_mutex.
+static int set_filter_flags_locked(SFilter *f, int flags);
+
 int add_filter(int aid, int pid, void *callback, void *opaque, int flags) {
     uint8_t filter[FILTER_SIZE], mask[FILTER_SIZE];
     memset(filter, 0, sizeof(filter));
@@ -256,21 +257,14 @@ int add_filter(int aid, int pid, void *callback, void *opaque, int flags) {
 }
 int add_filter_mask(int aid, int pid, void *callback, void *opaque, int flags,
                     uint8_t *filter, uint8_t *mask) {
-    SFilter *f;
-    int i, fid = 0;
-    std::lock_guard<SMutex> lock(filters_mutex);
-
     if (pid < 0 || pid > 8191)
         LOG_AND_RETURN(-1, "%s failed, pid %d", __FUNCTION__, pid);
 
-    fid = find_new_id((void **)filters, MAX_FILTERS);
-    if (fid == -1)
+    std::lock_guard<SMutex> lock(filters_mutex);
+    SFilter *f = filters.obtain();
+    if (!f)
         LOG_AND_RETURN(-1, "%s failed", __FUNCTION__);
-    if (!filters[fid])
-        filters[fid] = new SFilter();
-
-    f = filters[fid];
-    f->id = fid;
+    int fid = f->id;
     f->opaque = opaque;
     f->pid = pid;
     f->callback = (filter_function)callback;
@@ -278,42 +272,38 @@ int add_filter_mask(int aid, int pid, void *callback, void *opaque, int flags,
     reset_filter_data(f);
     f->next_filter = -1;
     f->adapter = aid;
-    f->enabled = 1;
+    f->master_filter = fid;
 
-    if (fid >= nfilters)
-        nfilters = fid + 1;
-
-    f->master_filter = f->id;
-
-    // this should be syncronized using filters_mutex
-
-    for (i = 0; i < nfilters; i++)
-        if (i != fid && filters[i] && filters[i]->enabled &&
-            filters[i]->adapter == aid && filters[i]->pid == pid &&
-            filters[i]->next_filter == -1) {
-            filters[i]->next_filter = fid;
-            f->master_filter = filters[i]->master_filter;
+    for (SFilter *o : filters)
+        if (o->id != fid && o->adapter == aid && o->pid == pid &&
+            o->next_filter == -1) {
+            o->next_filter = fid;
+            f->master_filter = o->master_filter.load();
         }
-    set_filter_flags(fid, flags);
-    set_filter_mask(fid, filter, mask);
+    set_filter_flags_locked(f, flags);
+    memcpy(f->filter, filter, sizeof(f->filter));
+    memcpy(f->mask, mask, sizeof(f->mask));
+    f->mask_len = get_mask_len(f->mask, sizeof(f->mask));
+
+    SPid *p = find_pid(aid, pid);
+    if (p)
+        p->filter = fid;
+    f->enabled = 1;
 
     LOG("new filter %d added for adapter %d, pid %d, flags %d, mask_len %d, "
         "master_filter %d",
-        fid, f->adapter, pid, f->flags, f->mask_len, f->master_filter);
-
-    SPid *p = find_pid(f->adapter, pid);
-    if (p)
-        p->filter = fid;
+        fid, f->adapter, pid, f->flags.load(), f->mask_len.load(),
+        f->master_filter.load());
 
     return fid;
 }
 
-int reset_master_filter(int adapter, int pid, int id) {
-    int i, nf = 0;
-    for (i = 0; i < nfilters; i++)
-        if ((filters[i] && filters[i]->enabled &&
-             filters[i]->adapter == adapter && filters[i]->pid == pid)) {
-            filters[i]->master_filter = id;
+// Caller holds filters_mutex.
+int reset_master_filter(int aid, int pid, int id) {
+    int nf = 0;
+    for (SFilter *f : filters)
+        if (f->adapter == aid && f->pid == pid) {
+            f->master_filter = id;
             nf++;
         }
     return nf;
@@ -321,30 +311,31 @@ int reset_master_filter(int adapter, int pid, int id) {
 
 int del_filter(int id) {
     SFilter *f;
-    int i, pid;
-    int adapter = -1;
+    int pid;
+    int aid = -1;
     LOG("deleting filter %d", id);
-    if (id < 0 || id >= MAX_FILTERS || !filters[id])
+    if (id < 0 || id >= MAX_FILTERS)
         return 0;
 
-    f = filters[id];
+    f = filters[static_cast<size_t>(id)];
+    if (!f)
+        return 0;
     std::lock_guard<SMutex> lock(filters_mutex);
     if (!f->enabled) {
         return 0;
     }
-    set_filter_flags(id, 0); // remote all pids if any
+    f->enabled = false;
+    set_filter_flags_locked(f, 0); // remote all pids if any
     pid = f->pid;
-    adapter = f->adapter;
+    aid = f->adapter;
     if (id == f->master_filter) {
         int master_filter = f->next_filter;
         SFilter *m = get_filter(master_filter);
         if (!m) // double check there is no other filter
         {
-            for (i = 0; i < nfilters; i++)
-                if (i != id && (filters[i] && filters[i]->enabled &&
-                                filters[i]->adapter == f->adapter &&
-                                filters[i]->pid == pid)) {
-                    m = filters[i];
+            for (SFilter *o : filters)
+                if (o->id != id && o->adapter == f->adapter && o->pid == pid) {
+                    m = o;
                     LOGM("warning: filter %d was also found for pid %d", m->id,
                          pid);
                     break;
@@ -356,33 +347,34 @@ int del_filter(int id) {
         if (m) // reset master_filter for all filters
             reset_master_filter(f->adapter, pid, m->id);
     } else {
-        for (i = 0; i < nfilters; i++)
-            if (filters[i] && filters[i]->enabled &&
-                filters[i]->adapter == f->adapter && filters[i]->pid == pid &&
-                filters[i]->next_filter == f->id) {
-                filters[i]->next_filter = f->next_filter;
+        for (SFilter *o : filters)
+            if (o->adapter == f->adapter && o->pid == pid &&
+                o->next_filter == f->id) {
+                o->next_filter = f->next_filter.load();
                 break;
             }
     }
-    i = MAX_FILTERS;
-    while (--i >= 0)
-        if (filters[i] && filters[i]->enabled)
+    int last = -1;
+    for (size_t j = filters.size(); j > 0; --j) {
+        SFilter *o = filters[j - 1];
+        if (o && o->enabled) {
+            last = o->id;
             break;
-    nfilters = i + 1;
+        }
+    }
+    filters.shrink_to(static_cast<size_t>(last + 1));
     f->pid = -1;
-    f->enabled = 0;
-    LOG("deleted filter %d, ad %d, pid %d, max filters %d", id, adapter, pid,
-        nfilters);
+    f->allocated = false;
+    LOG("deleted filter %d, ad %d, pid %d, max filters %d", id, aid, pid,
+        (int)filters.size());
     return 0;
 }
 int get_pid_filter(int aid, int pid) {
-    int i;
-    for (i = 0; i < nfilters; i++)
-        if (filters[i] && filters[i]->enabled && filters[i]->adapter == aid &&
-            filters[i]->pid == pid) {
-            LOGM("found filter %d for pid %d, master %d (max filters %d)", i,
-                 pid, filters[i]->master_filter, nfilters);
-            return filters[i]->master_filter;
+    for (SFilter *f : filters)
+        if (f->adapter == aid && f->pid == pid) {
+            LOGM("found filter %d for pid %d, master %d (max filters %d)",
+                 f->id, pid, f->master_filter.load(), (int)filters.size());
+            return f->master_filter;
         }
     return -1;
 }
@@ -400,10 +392,7 @@ int get_active_filters_for_pid(int master_filter, int aid, int pid, int flags) {
     return add_remove;
 }
 
-int set_filter_flags(int id, int flags) {
-    SFilter *f = get_filter(id);
-    if (!f)
-        LOG_AND_RETURN(1, "%s: filter %d not found", __FUNCTION__, id)
+static int set_filter_flags_locked(SFilter *f, int flags) {
     f->flags = flags;
     if (flags & FILTER_ADD_REMOVE) {
         SPid *p = find_pid(f->adapter, f->pid);
@@ -420,16 +409,29 @@ int set_filter_flags(int id, int flags) {
                                  p);
                 update_pids(f->adapter);
             } else
-                LOGM("pid not found or pid in use by %lu streams",
-                     p ? p->sid.size() : -1);
+                LOGM("pid not found or pid in use by %d streams",
+                     p ? static_cast<int>(p->sid.size()) : -1);
         }
     }
     return 0;
 }
 
+int set_filter_flags(int id, int flags) {
+    SFilter *f = get_filter(id);
+    if (!f)
+        LOG_AND_RETURN(1, "%s: filter %d not found", __FUNCTION__, id)
+    std::lock_guard<SMutex> lock(filters_mutex);
+    if (!f->enabled)
+        LOG_AND_RETURN(1, "%s: filter %d not found", __FUNCTION__, id)
+    return set_filter_flags_locked(f, flags);
+}
+
 int set_filter_opaque(int id, void *opaque) {
     SFilter *f = get_filter(id);
     if (!f)
+        LOG_AND_RETURN(1, "%s: filter %d not found", __FUNCTION__, id)
+    std::lock_guard<SMutex> lock(filters_mutex);
+    if (!f->enabled)
         LOG_AND_RETURN(1, "%s: filter %d not found", __FUNCTION__, id)
     f->opaque = opaque;
     return 0;
@@ -437,21 +439,23 @@ int set_filter_opaque(int id, void *opaque) {
 
 int set_filter_mask(int id, uint8_t *filter, uint8_t *mask) {
     SFilter *f = get_filter(id);
-    if (f) {
-        memcpy(f->filter, filter, sizeof(f->filter));
-        memcpy(f->mask, mask, sizeof(f->mask));
-        f->mask_len = get_mask_len(f->mask, sizeof(f->mask));
-    } else
+    if (!f)
+        LOG_AND_RETURN(1, "%s: filter %d not found", __FUNCTION__, id);
+    std::lock_guard<SMutex> lock(filters_mutex);
+    if (!f->enabled) {
         LOGM("%s: filter %d not found", __FUNCTION__, id);
-    return f ? 0 : 1;
+        return 1;
+    }
+    memcpy(f->filter, filter, sizeof(f->filter));
+    memcpy(f->mask, mask, sizeof(f->mask));
+    f->mask_len = get_mask_len(f->mask, sizeof(f->mask));
+    return 0;
 }
 
 void delete_filter_for_adapter(int aid) {
-    int i;
-    for (i = 0; i < nfilters; i++)
-        if (filters[i] && filters[i]->enabled && (filters[i]->adapter == aid) &&
-            !(filters[i]->flags & FILTER_PERMANENT))
-            del_filter(i);
+    for (SFilter *f : filters)
+        if (f->adapter == aid && !(f->flags & FILTER_PERMANENT))
+            del_filter(f->id);
     return;
 }
 int match_filter(SFilter *f, unsigned char *b) {
@@ -477,10 +481,10 @@ int match_filter(SFilter *f, unsigned char *b) {
         "filter %smatch: id %d: pid %d, flags %d, mask_len %d, filter -> %02X "
         "%02X %02X %02X %02X, mask ->%02X %02X %02X %02X %02X -> data %02X "
         "[%02x %02x] %02X %02X %02X %02X",
-        match ? "" : "not ", f->id, f->pid, f->flags, f->mask_len, f->filter[0],
-        f->filter[1], f->filter[2], f->filter[3], f->filter[4], f->mask[0],
-        f->mask[1], f->mask[2], f->mask[3], f->mask[4], b[0], b[1], b[2], b[3],
-        b[4], b[5], b[6]);
+        match ? "" : "not ", f->id, f->pid, f->flags.load(), f->mask_len.load(),
+        f->filter[0], f->filter[1], f->filter[2], f->filter[3], f->filter[4],
+        f->mask[0], f->mask[1], f->mask[2], f->mask[3], f->mask[4], b[0], b[1],
+        b[2], b[3], b[4], b[5], b[6]);
     return match;
 }
 
@@ -495,7 +499,8 @@ void process_filter(SFilter *f, unsigned char *b) {
         if (!(f->flags & FILTER_EMM))
             match = match_filter(f, b + 5);
         DEBUGM("matching pid %d, filter %d, match %d, flags %d, isEMM %d",
-               f->pid, f->id, match, f->flags, (f->flags & FILTER_EMM) > 0);
+               f->pid, f->id, match, f->flags.load(),
+               (f->flags & FILTER_EMM) > 0);
         f->match = match;
     }
     if (f->match || (f->flags & FILTER_EMM)) {
@@ -561,9 +566,9 @@ char *cw_to_string(SCW *cw, char *buf) {
             "%jd ms, "
             "CW: %02X %02X %02X %02X %02X %02X %02X %02X",
             cw->id, cw->parity, cw->pmt,
-            cw->opaque && *(uint8_t *)cw->opaque ? " ICAM," : "",
-            ctime - cw->time, cw->expiry - ctime, cw->cw[0], cw->cw[1],
-            cw->cw[2], cw->cw[3], cw->cw[4], cw->cw[5], cw->cw[6], cw->cw[7]);
+            cw->algo == CA_ALGO_DVBCSA_ICAM ? " ICAM," : "", ctime - cw->time,
+            cw->expiry - ctime, cw->cw[0], cw->cw[1], cw->cw[2], cw->cw[3],
+            cw->cw[4], cw->cw[5], cw->cw[6], cw->cw[7]);
     if (cw->iv[0])
         sprintf(buf + strlen(buf),
                 ", IV: %02X %02X %02X %02X %02X %02X %02X %02X", cw->iv[0],
@@ -572,16 +577,17 @@ char *cw_to_string(SCW *cw, char *buf) {
     return buf;
 }
 
-void clear_cw_for_pmt(int master_pmt, int parity) {
+void clear_cw_for_pmt(int pmt_id, int parity) {
     int i;
     int64_t ctime = getTick();
+    std::lock_guard<SMutex> lock(cws_mutex);
     for (i = 0; i < ncws; i++)
-        if (cws[i] && cws[i]->enabled && cws[i]->pmt == master_pmt &&
+        if (cws[i] && cws[i]->enabled && cws[i]->pmt == pmt_id &&
             cws[i]->parity == parity) {
             LOG("disabling CW %d, parity %d created %jd ms ago", i,
                 cws[i]->parity, ctime - cws[i]->time);
             if (cws[i]->op->stop_cw)
-                cws[i]->op->stop_cw(cws[i], get_pmt(master_pmt));
+                cws[i]->op->stop_cw(cws[i], get_pmt(pmt_id));
             cws[i]->enabled = 0;
         }
     i = MAX_CW;
@@ -599,11 +605,13 @@ void clear_cw_for_pmt(int master_pmt, int parity) {
 #define PID_PARITY_CHANGE 0x80
 int wait_pusi(adapter *ad, int len) {
     uint8_t pids[8192], parity[8192];
-    int i, cp, op;
+    int i;
+    uint8_t cp, op;
     memset(pids, 0, sizeof(pids));
     memset(parity, 0, sizeof(parity));
     for (i = 0; i < MAX_PIDS; i++)
-        if (ad->pids[i].flags == PID_STATE_ACTIVE && (ad->pids[i].pmt >= 0))
+        if (ad->pids[i].flags == PID_STATE_ACTIVE && (ad->pids[i].pmt >= 0) &&
+            ad->pids[i].pid < 8192)
             pids[ad->pids[i].pid] = PID_INIT;
     for (i = 0; i < len; i += DVB_FRAME) {
         uint8_t *b = ad->buf + i;
@@ -622,7 +630,7 @@ int wait_pusi(adapter *ad, int len) {
             }
             // pusi
             if (b[1] & 0x40) {
-                pids[pid] &= ~PID_PARITY_CHANGE;
+                pids[pid] &= ~PID_PARITY_CHANGE & 0xFF;
             }
         }
     }
@@ -635,38 +643,41 @@ int wait_pusi(adapter *ad, int len) {
     return 0;
 }
 
-void disable_cw(int master_pmt) {
-    SPMT *pmt = get_pmt(master_pmt);
+void disable_cw(int pmt_id) {
+    SPMT *pmt = get_pmt(pmt_id);
     if (pmt) {
         pmt->update_cw = 1;
     }
 }
 
-void cw_decrypt_stream(SCW *cw, SPMT_batch *batch, int len) {
-    SPMT_batch out[len + 1];
-    int i;
+void cw_decrypt_stream(SCW *cw, SPMT_batch *batch, size_t len) {
+    std::vector<SPMT_batch> outv(len + 1);
+    SPMT_batch *out = outv.data();
+    size_t i;
     for (i = 0; i < len; i++) {
         int adapt_len = get_adaptation_len(batch[i].data);
         out[i].data = batch[i].data + adapt_len;
-        out[i].len = DVB_FRAME - adapt_len;
+        out[i].len = static_cast<unsigned int>(DVB_FRAME - adapt_len);
     }
-    cw->op->decrypt_stream(cw, out, len);
+    cw->op->decrypt_stream(cw, out, static_cast<int>(len));
 }
 
 // Return 0 if the packet was decrypted successfully, 1 otherwise
-int test_decrypt_packet(SCW *cw, SPMT_batch *start, int len) {
-    uint8_t data[len * 188 + 10];
-    int i = 0;
+int test_decrypt_packet(SCW *cw, SPMT_batch *start, size_t len) {
+    std::vector<uint8_t> datav(len * 188 + 256);
+    uint8_t *data = datav.data();
+    size_t i = 0;
     uint32_t pos = 0;
-    LOGM("Testing len %d, CW: %s", len, cw_to_string(cw, (char *)data));
-    SPMT_batch batch[len + 1];
+    LOGM("Testing len %zu, CW: %s", len, cw_to_string(cw, (char *)data));
+    std::vector<SPMT_batch> batchv(len + 1);
+    SPMT_batch *batch = batchv.data();
     for (i = 0; i < len; i++) {
         hexdump("test_decrypt_packet before: ", start[i].data, start[i].len);
         memcpy(data + pos, start[i].data, start[i].len);
         batch[i].data = data + pos;
         batch[i].len = start[i].len;
         pos += start[i].len;
-        if (pos > sizeof(data))
+        if (pos > datav.size())
             break;
     }
 
@@ -682,9 +693,9 @@ int test_decrypt_packet(SCW *cw, SPMT_batch *start, int len) {
 }
 
 // copy also the TS to prevent poluting the adapter buffer
-int fill_packet_start_indicator(SPMT_batch *all, int max_all, SPMT_batch *start,
-                                int max_start) {
-    int i = 0, s = 0;
+size_t fill_packet_start_indicator(SPMT_batch *all, size_t max_all,
+                                   SPMT_batch *start, size_t max_start) {
+    size_t i = 0, s = 0;
     for (i = 0; i < max_all; i++) {
         if ((all[i].data[1] & 0xC0) == 0x40) {
             start[s].data = all[i].data;
@@ -708,36 +719,38 @@ void dump_cws() {
 }
 
 void update_cw(SPMT *pmt) {
-    SCW *cw = NULL, *old_cw = pmt->cw;
+    SCW *cw = NULL, *old_cw = pmt->cw.load();
     char buf[300];
     int64_t ctime = getTick();
     int i = 0;
     SPMT_batch start[10];
-    int len = fill_packet_start_indicator(pmt->batch, pmt->blen, start, 9);
+    size_t len = fill_packet_start_indicator(pmt->batch, pmt->blen, start, 9);
     int validated = (len > 0);
 
     // If no CW exists and we can validate the CW, try to find one again
     // Helps for CI+ case
-    if (!pmt->cw && !pmt->update_cw && validated)
+    if (!pmt->cw.load() && !pmt->update_cw && validated)
         pmt->update_cw = 1;
 
     if (!pmt->update_cw)
         return;
 
+    // send_cw() fills cws[] from other threads (dvbapi/ca)
+    std::lock_guard<SMutex> lock(cws_mutex);
     pmt->last_update_cw = ctime;
 
     // Find a CW that matches the stream that has start indicator (which
     // starts with 0 0 1) if no packet with start indicator found (len ==
     // 0), choose the latest CW this generally happens on parity change
     // where there are no more packets in the buffer
-    pmt->cw = NULL;
+    pmt->cw.store(nullptr);
     for (i = 0; i < ncws; i++)
         if (cws[i] && cws[i]->enabled && pmt->parity == cws[i]->parity &&
             cws[i]->pmt == pmt->id) {
             if (ctime > cws[i]->expiry)
                 continue;
             if (len && !test_decrypt_packet(cws[i], start, len)) {
-                LOGM("correct CW found (len %d): %s", len,
+                LOGM("correct CW found (len %zu): %s", len,
                      cw_to_string(cws[i], buf));
                 cw = cws[i];
                 break;
@@ -765,29 +778,29 @@ void update_cw(SPMT *pmt) {
         }
 
     LOGL(old_cw == cw ? DEFAULT_LOG : 1,
-         "found CW: %d %s for %s PMT %d, old cw %d, packets %d, parity %d, pid "
-         "%d: %s",
+         "found CW: %d %s for %s PMT %d, old cw %d, packets %zu, parity %d, "
+         "pid %d: %s",
          cw ? cw->id : -1, validated ? "[validated]" : "[not validated]",
-         pmt->name, pmt->id, old_cw ? old_cw->id : -1, pmt->blen, pmt->parity,
-         pmt->pid, cw_to_string(cw, buf));
+         pmt->name, pmt->id, old_cw ? old_cw->id : -1, pmt->blen,
+         pmt->parity.load(), pmt->pid, cw_to_string(cw, buf));
 
     // don't search again for a CW
     pmt->update_cw = 0;
     if (!validated)
         pmt->update_cw = 1;
-    pmt->cw = NULL;
+    pmt->cw.store(nullptr);
     if (cw) {
-        int64_t ctime = getTick();
-        pmt->cw = cw;
+        int64_t now = getTick();
+        pmt->cw.store(cw);
 
         if (!cw->set_time)
-            cw->set_time = ctime;
+            cw->set_time = now;
 
         // expire all CWs set before the current CW
         if (validated) {
             for (i = 0; i < ncws; i++)
                 if (cws[i] && cws[i] != cw && cws[i]->enabled &&
-                    cws[i]->expiry > ctime && cws[i]->pmt == pmt->id &&
+                    cws[i]->expiry > now && cws[i]->pmt == pmt->id &&
                     cws[i]->parity == cw->parity && cws[i]->set_time > 0) {
                     cws[i]->expiry = getTick() + 10000;
                     LOG("Expiring CW %d for pmt %d: %s", cws[i]->id, pmt->id,
@@ -803,40 +816,41 @@ void update_cw(SPMT *pmt) {
     }
 }
 
+// An expired CW stays in pmt->cw until update_cw() picks another one and the
+// adapter thread may still decrypt with it, so its slot must not be reused
+static int cw_in_use(SCW *c) {
+    SPMT *p = get_pmt(c->pmt);
+    return p && p->cw.load() == c;
+}
+
 int send_cw(int pmt_id, int algo, int parity, uint8_t *cw, uint8_t *iv,
             int64_t expiry, void *opaque) {
     char buf[300];
-    int i, master_pmt;
+    int i;
     int64_t ctime = getTick();
     SCW_op *op = get_op_for_algo(algo);
     SPMT *pmt = get_pmt(pmt_id);
     if (!pmt)
         LOG_AND_RETURN(1, "%s: pmt not found %d", __FUNCTION__, pmt_id);
-    master_pmt = pmt->master_pmt;
-    pmt = get_pmt(master_pmt);
-    if (!pmt) {
-        LOG("%s: master pmt not found %d for pmt %d", __FUNCTION__, master_pmt,
-            pmt_id);
-        pmt = get_pmt(pmt_id);
-        if (!pmt)
-            LOG_AND_RETURN(2, "%s: pmt %d and master pmt not found %d ",
-                           __FUNCTION__, pmt_id, master_pmt);
-    }
     if (!op)
         LOG_AND_RETURN(3, "op not found for algo %d", algo);
 
+    std::lock_guard<SMutex> lock(cws_mutex);
+    // Re-fetch under the lock: the PMT may have been deleted and
+    // re-added between the lookup above and the lock.
+    pmt = get_pmt(pmt_id);
+    if (!pmt)
+        LOG_AND_RETURN(1, "%s: pmt %d gone", __FUNCTION__, pmt_id);
     for (i = 0; i < MAX_CW; i++)
-        if (cws[i] && cws[i]->enabled && cws[i]->pmt == master_pmt &&
+        if (cws[i] && cws[i]->enabled && cws[i]->pmt == pmt_id &&
             cws[i]->parity == parity && ctime < cws[i]->expiry &&
             !memcmp(cw, cws[i]->cw, cws[i]->cw_len))
             LOG_AND_RETURN(1, "cw already exist at position %d: %s ", i,
                            cw_to_string(cws[i], buf));
 
-    std::lock_guard<SMutex> lock(cws_mutex);
     for (i = 0; i < MAX_CW; i++)
-        if (!cws[i] || (!cws[i]->enabled && cws[i]->algo == algo) ||
-            (cws[i]->enabled && cws[i]->algo == algo &&
-             (ctime > cws[i]->expiry)))
+        if (!cws[i] || (cws[i]->algo == algo && !cw_in_use(cws[i]) &&
+                        (!cws[i]->enabled || ctime > cws[i]->expiry)))
             break;
     if (i == MAX_CW) {
         LOG("CWS is full %d", i);
@@ -851,12 +865,12 @@ int send_cw(int pmt_id, int algo, int parity, uint8_t *cw, uint8_t *iv,
     SCW *c = cws[i];
 
     if (c->enabled && c->op->stop_cw)
-        c->op->stop_cw(cw, pmt);
+        c->op->stop_cw(c, pmt);
 
     c->id = i;
     c->adapter = pmt->adapter;
     c->parity = parity;
-    c->pmt = master_pmt;
+    c->pmt = pmt_id;
     c->cw_len = 16;
     c->time = getTick();
     c->set_time = 0;
@@ -866,18 +880,20 @@ int send_cw(int pmt_id, int algo, int parity, uint8_t *cw, uint8_t *iv,
     else
         c->expiry = c->time + expiry * 1000;
 
-    if (parity == pmt->parity && pmt->cw && pmt->last_update_cw > 0) {
+    SCW *cur = pmt->cw.load();
+    if (parity == pmt->parity && cur && pmt->last_update_cw > 0) {
         int res = 0;
         if (!pmt->update_cw) {
-            c->time =
-                pmt->cw->time - 1000; // We set the time before the active CW
+            // We set the time before the active CW
+            c->time = cur->time - 1000;
             res = 1;
         }
         LOG("CW %d for PMT %d (%s) Warning! New CW using the current parity%s",
             c->id, pmt_id, pmt->name, res ? " and perhaps a fake one!" : "");
     }
 
-    if (algo < 2)
+    if (algo == CA_ALGO_DVBCSA || algo == CA_ALGO_DES ||
+        algo == CA_ALGO_DVBCSA_ICAM)
         c->cw_len = 8;
     c->algo = algo;
     memcpy(c->cw, cw, c->cw_len);
@@ -887,15 +903,15 @@ int send_cw(int pmt_id, int algo, int parity, uint8_t *cw, uint8_t *iv,
         memset(c->iv, 0, sizeof(c->iv));
     c->op = op;
     c->op->set_cw(c, pmt);
-    if (!pmt->cw)
+    if (!pmt->cw.load())
         pmt->update_cw = 1;
     c->enabled = 1;
     if (i >= ncws)
         ncws = i + 1;
 
-    LOG("CW %d for PMT %d (%s), master %d, pid %d, for %s parity, %s", c->id,
-        pmt_id, pmt->name, master_pmt, pmt->pid,
-        c->parity != pmt->parity ? "next" : "current", cw_to_string(c, buf));
+    LOG("CW %d for PMT %d (%s), pid %d, for %s parity, %s", c->id, pmt_id,
+        pmt->name, pmt->pid, c->parity != pmt->parity ? "next" : "current",
+        cw_to_string(c, buf));
     return 0;
 }
 
@@ -903,8 +919,8 @@ int send_cw(int pmt_id, int algo, int parity, uint8_t *cw, uint8_t *iv,
 // If CW not found, tries to find one
 // pmt->blen needs to be 0 at the end of this
 int decrypt_batch(SPMT *pmt) {
-    int i;
-    SCW *old_cw = pmt->cw;
+    size_t i;
+    SCW *old_cw = pmt->cw.load();
 
     if (pmt->blen <= 0) {
         return 0;
@@ -912,37 +928,85 @@ int decrypt_batch(SPMT *pmt) {
 
     update_cw(pmt);
 
-    if (!pmt->cw) {
+    int64_t now = getTick();
+    SCW *cw = pmt->cw.load();
+    if (!cw) {
+        if (pmt->undecrypted_since == 0)
+            pmt->undecrypted_since = now;
+        pmt->undecrypted_pkts += pmt->blen;
         pmt->blen = 0;
         return 1;
     }
 
+    if (pmt->undecrypted_since != 0) {
+        int64_t delay = now - pmt->undecrypted_since;
+        if (pmt->last_decrypt_ok == 0) {
+            LOG("PMT %d (%s): first CW for parity %d after %jd ms, %zu packets "
+                "not decrypted",
+                pmt->id, pmt->name, pmt->parity.load(), delay,
+                pmt->undecrypted_pkts);
+        } else {
+            LOG("PMT %d (%s): CW for parity %d late by %jd ms, %zu packets not "
+                "decrypted",
+                pmt->id, pmt->name, pmt->parity.load(), delay,
+                pmt->undecrypted_pkts);
+        }
+        pmt->undecrypted_since = 0;
+        pmt->undecrypted_pkts = 0;
+    }
+
     int pid = PID_FROM_TS(pmt->batch[0].data);
-    cw_decrypt_stream(pmt->cw, pmt->batch, pmt->blen);
-    LOGM("pmt: decrypted pmt %d, packets %d, CW %d, old CW %d, parity %d at "
-         "len %d, channel_id %d (pid %d)",
-         pmt->id, pmt->blen, pmt->cw->id, old_cw ? old_cw->id : -1, pmt->parity,
-         pmt->blen, pmt->sid, pid);
+    cw_decrypt_stream(cw, pmt->batch, pmt->blen);
+    LOGM("pmt: decrypted pmt %d, packets %zu, CW %d, old CW %d, parity %d at "
+         "len %zu, channel_id %d (pid %d)",
+         pmt->id, pmt->blen, cw->id, old_cw ? old_cw->id : -1,
+         pmt->parity.load(), pmt->blen, pmt->sid, pid);
     for (i = 0; i < pmt->blen; i++)
         pmt->batch[i].data[3] &= 0x3F; // clear the encrypted flags
+    if (!pmt->update_cw) // the CW was verified, not just the newest one
+        pmt->last_decrypt_ok = now;
     pmt->blen = 0;
 
     return 0;
 }
 
+// Log how early the incoming parity's CW arrived before the stream switched.
+static void log_cw_margin(SPMT *pmt, int8_t cp, int64_t now) {
+    int cw_id = -1;
+    int64_t cw_time = 0;
+    {
+        std::lock_guard<SMutex> lock(cws_mutex);
+        SCW *best = nullptr;
+        for (int i = 0; i < ncws; i++) {
+            SCW *c = cws[i];
+            if (c && c->enabled && c->pmt == pmt->id && c->parity == cp &&
+                c->set_time == 0 && now <= c->expiry &&
+                (!best || best->time < c->time))
+                best = c;
+        }
+        if (best) {
+            cw_id = best->id;
+            cw_time = best->time;
+        }
+    }
+    if (cw_id >= 0) {
+        LOGM("PMT %d (%s): CW %d for parity %d ready %jd ms before switch",
+             pmt->id, pmt->name, cw_id, cp, now - cw_time);
+    }
+}
+
 int pmt_decrypt_stream(adapter *ad) {
-    SPMT *pmt = NULL, *master = NULL;
+    SPMT *pmt = NULL;
     // max batch
     int i = 0;
     unsigned char *b;
     SPid *p = NULL;
     int pid;
-    int cp;
+    int8_t cp;
     int rlen = ad->rlen;
-    int pmt_id[rlen / DVB_FRAME + 10];
-    int pmt_ids = 0;
-
-    memset(pmt_id, -1, sizeof(pmt_id));
+    int64_t now = getTick();
+    std::vector<int> pmt_id(static_cast<size_t>(rlen / DVB_FRAME + 10), -1);
+    size_t pmt_ids = 0;
 
     for (i = 0; i < rlen; i += DVB_FRAME) {
         b = ad->buf + i;
@@ -957,10 +1021,8 @@ int pmt_decrypt_stream(adapter *ad) {
                        pid, p ? p->pmt : -3, i / 188, i);
                 continue; // cannot decrypt
             }
+            pmt->last_scrambled_pkt = now;
 
-            master = get_pmt(pmt->master_pmt);
-            if (master)
-                pmt = master;
             cp = ((b[3] & 0x40) > 0);
 
             if (pmt->parity == -1)
@@ -975,17 +1037,14 @@ int pmt_decrypt_stream(adapter *ad) {
                     pmt->name, pmt->id, cp, pid, b[0], b[1], b[2], b[3], b[4],
                     b[5], b[6]);
 
+                log_cw_margin(pmt, cp, now);
                 pmt->parity = cp;
                 disable_cw(pmt->id);
             }
             if (!pmt->batch) {
-                int len =
-                    sizeof(pmt->batch[0]) * (opts.adapter_buffer / 188 + 100);
-                pmt->batch = (SPMT_batch *)alloca(len);
-                if (!pmt->batch) {
-                    LOG0("Failed to allocate batch with size %d in the stack",
-                         len);
-                }
+                pmt->batch_buffer.resize(
+                    static_cast<size_t>(opts.adapter_buffer / 188 + 100));
+                pmt->batch = pmt->batch_buffer.data();
             }
 
             pmt->batch[pmt->blen].data = b;
@@ -995,18 +1054,213 @@ int pmt_decrypt_stream(adapter *ad) {
     }
 
     // decrypt everything that's left
-    for (i = 0; i < pmt_ids; i++) {
-        if (pmts[pmt_id[i]] && pmts[pmt_id[i]]->blen > 0)
-            decrypt_batch(pmts[pmt_id[i]]);
-        if (pmts[pmt_id[i]] && pmts[pmt_id[i]]->batch != NULL)
-            pmts[pmt_id[i]]->batch = NULL;
+    for (int id : std::span(pmt_id).first(pmt_ids)) {
+        pmt = pmts[static_cast<size_t>(id)];
+        if (pmt && pmt->blen > 0)
+            decrypt_batch(pmt);
+        if (pmt && pmt->batch != NULL)
+            pmt->batch = NULL;
     }
     return 0;
 }
 
-void start_active_pmts(adapter *ad) {
+// Release exactly this PMT's pid claims, never another PMT's.
+static void release_pmt_claims(adapter *ad, SPMT *pmt) {
+    for (int i = 0; i < MAX_PIDS; i++)
+        if (ad->pids[i].pmt == pmt->id)
+            ad->pids[i].pmt = -1;
+}
+
+// A client subscribes the pid; on a CI adapter DDCI subscribes it for the
+// service it registered, so its regenerated PMT can reach the CAM.
+static int pid_subscribed(adapter *ad, SPid *p) {
+    if (!p)
+        return 0;
+    if (ad->type == ADAPTER_CI && p->sid.count(DDCI_SID))
+        return 1;
+    return spid_has_client_sid(p);
+}
+
+// Completeness: percent of the PMT's stream and ECM pids carrying
+// any client sid (adapter-wide union; DDCI plumbing excluded).
+template <typename Lookup>
+static int pmt_completeness_pct(SPMT *pmt, Lookup pid_of) {
+    int total = 0, matched = 0;
+    for (const auto &sp : pmt->stream_pids) {
+        total++;
+        if (spid_has_client_sid(pid_of(sp.pid)))
+            matched++;
+    }
+    for (int k = 0; k < pmt->caids; k++) {
+        total++;
+        if (spid_has_client_sid(pid_of(pmt->ca[k]->pid)))
+            matched++;
+    }
+    return total ? matched * 100 / total : 0;
+}
+
+// Election order: earliest subscriber, then highest completeness.
+// Full ties never outrank, the holder keeps its claims (#1515).
+static int choice_outranks(uint32_t order, int pct, uint32_t r_order,
+                           int r_pct) {
+    if (order != r_order)
+        return order < r_order;
+    return pct > r_pct;
+}
+
+// Live AV check for the update path: NEW counts, DELETED does not.
+static int has_live_av(adapter *ad, SPMT *pmt) {
+    for (const auto &sp : pmt->stream_pids) {
+        SPid *s;
+        if (!sp.is_audio && !sp.is_video)
+            continue;
+        s = find_pid(ad->id, sp.pid);
+        if (s && (s->flags == PID_STATE_ACTIVE || s->flags == PID_STATE_NEW) &&
+            pid_subscribed(ad, s))
+            return 1;
+    }
+    return 0;
+}
+
+// Start needs own pid + AV; a running PMT stays candidate on AV alone.
+static int is_start_candidate(adapter *ad, SPid **pids, SPMT *pmt) {
+    SPid *pp = pids[pmt->pid];
+    if (pmt->state != PMT_RUNNING && !pid_subscribed(ad, pp))
+        return 0;
+    for (const auto &sp : pmt->stream_pids)
+        if ((sp.is_audio || sp.is_video) && pid_subscribed(ad, pids[sp.pid]))
+            return 1;
+    return 0;
+}
+
+// True when the PMT owns at least one subscribed audio/video pid.
+static int holds_av_claim(adapter *ad, SPid **pids, SPMT *pmt) {
+    for (const auto &sp : pmt->stream_pids) {
+        if (!sp.is_audio && !sp.is_video)
+            continue;
+        SPid *s = pids[sp.pid];
+        if (s && s->pmt == pmt->id && pid_subscribed(ad, s))
+            return 1;
+    }
+    return 0;
+}
+
+// Duplicates match as multisets on streams and CA descriptors (parse order
+// is unstable); shared AV with different ECMs (30W pid 817) stays distinct.
+static int same_descriptors(const std::vector<descriptor_t> &lhs,
+                            const std::vector<descriptor_t> &rhs) {
+    if (lhs.size() != rhs.size())
+        return 0;
+    std::vector<char> used(rhs.size(), 0);
+    for (const auto &da : lhs) {
+        size_t j;
+        for (j = 0; j < rhs.size(); j++)
+            if (!used[j] && da == rhs[j]) {
+                used[j] = 1;
+                break;
+            }
+        if (j == rhs.size())
+            return 0;
+    }
+    return 1;
+}
+
+static int same_stream_pid(const SStreamPid &sa, const SStreamPid &sb) {
+    return sa.pid == sb.pid && sa.type == sb.type &&
+           sa.is_audio == sb.is_audio && sa.is_video == sb.is_video &&
+           same_descriptors(sa.descriptors, sb.descriptors);
+}
+
+static int same_stream_pids(SPMT *lhs, SPMT *rhs) {
+    if (lhs->stream_pids.size() != rhs->stream_pids.size())
+        return 0;
+    if (!same_descriptors(lhs->descriptors, rhs->descriptors))
+        return 0;
+    std::vector<char> used(rhs->stream_pids.size(), 0);
+    for (const auto &sa : lhs->stream_pids) {
+        size_t j;
+        for (j = 0; j < rhs->stream_pids.size(); j++)
+            if (!used[j] && same_stream_pid(sa, rhs->stream_pids[j])) {
+                used[j] = 1;
+                break;
+            }
+        if (j == rhs->stream_pids.size())
+            return 0;
+    }
+    return 1;
+}
+
+// Drop the CA list so the update parse rebuilds it; entries are kept
+// for reuse and never freed here (cross-thread readers hold them).
+static void reset_pmt_ca(SPMT *pmt) { pmt->caids = 0; }
+
+typedef struct {
+    SPMT *pmt;
+    char candidate;
+    uint32_t order;
+} SPmtChoice;
+
+// Subscription gate for the late-parse handover: own PMT pid plus one
+// audio/video pid subscribed by a real client.
+static int is_pmt_subscribed(adapter *ad, SPMT *pmt) {
+    SPid *pp = find_pid(ad->id, pmt->pid);
+    if (!pp || pp->flags != PID_STATE_ACTIVE || !pid_subscribed(ad, pp))
+        return 0;
+    for (const auto &sp : pmt->stream_pids) {
+        SPid *s;
+        if (!sp.is_audio && !sp.is_video)
+            continue;
+        s = find_pid(ad->id, sp.pid);
+        if (s && s->flags == PID_STATE_ACTIVE && pid_subscribed(ad, s))
+            return 1;
+    }
+    return 0;
+}
+
+// A newly parsed PMT takes over only owners it outranks (order,
+// then completeness): stop each of them and release their claims.
+static void handover_claims_from_lower_priority(adapter *ad, SPMT *pmt) {
+    // ACTIVE-only like the election snapshot, so a NEW pid never
+    // boosts handover pct alone (no stop-then-reclaim transient).
+    auto pid_lookup = [&](int pid) {
+        SPid *p = find_pid(ad->id, pid);
+        return p && p->flags == PID_STATE_ACTIVE ? p : nullptr;
+    };
+    SPid *pp = find_pid(ad->id, pmt->pid);
+    uint32_t order = (pp && pp->order) ? pp->order : UINT32_MAX;
+    int pct = pmt_completeness_pct(pmt, pid_lookup);
+    for (const auto &sp : pmt->stream_pids) {
+        SPid *s = find_pid(ad->id, sp.pid);
+        SPMT *old;
+        SPid *op;
+        uint32_t old_order;
+        if (!sp.is_audio && !sp.is_video)
+            continue;
+        if (!s || s->flags != PID_STATE_ACTIVE || s->pmt < 0)
+            continue;
+        old = get_pmt(s->pmt);
+        if (!old || old == pmt)
+            continue;
+        if (old->state != PMT_RUNNING && old->state != PMT_STARTING)
+            continue;
+        op = find_pid(ad->id, old->pid);
+        old_order = (op && op->order) ? op->order : UINT32_MAX;
+        if (!choice_outranks(order, pct, old_order,
+                             pmt_completeness_pct(old, pid_lookup)))
+            continue; // higher or equal priority keeps its claims
+        LOG("PMT %d takes over from lower-priority PMT %d", pmt->id, old->id);
+        stop_pmt(old, ad);
+        release_pmt_claims(ad, old);
+    }
+}
+
+// Earliest subscriber wins each pid, highest completeness breaks
+// order ties; full ties keep the holder (#1515).
+void pmt_pid_updated_pids(adapter *ad) {
     int i;
     SPid *pids[8193];
+    SPmtChoice ch[MAX_PMT_FOR_ADAPTER];
+    int nch = 0;
     memset(pids, 0, sizeof(pids));
 
     for (i = 0; i < MAX_PIDS; i++)
@@ -1015,53 +1269,146 @@ void start_active_pmts(adapter *ad) {
         }
     for (i = 0; i < ad->active_pmts; i++) {
         SPMT *pmt = get_pmt(ad->active_pmt[i]);
-        if (!pmt)
+        if (pmt)
+            pmt->best = 0;
+    }
+    for (i = 0; i < ad->active_pmts && nch < MAX_PMT_FOR_ADAPTER; i++) {
+        SPMT *pmt = get_pmt(ad->active_pmt[i]);
+        SPid *pp;
+        if (!pmt || !is_start_candidate(ad, pids, pmt))
             continue;
-        int is_active = 0;
-        int first = 0;
-        int pmt_started = 0;
-        for (const auto &stream_pid : pmt->stream_pids) {
-            // for all audio and video streams start the PMT containing them
-            if ((stream_pid.is_audio || stream_pid.is_video) &&
-                pids[stream_pid.pid] && pmt->id == pmt->master_pmt) {
-                is_active = 1;
-#ifndef DISABLE_TABLES
-                if (!first) {
-                    first = 1;
-                    if (pmt->state == PMT_STOPPED) {
-                        start_pmt(pmt, ad);
-                        pmt_started = 1;
-                    }
-
-                    if (ad->ca_mask != (pmt->disabled_ca_mask | pmt->ca_mask)) {
-                        send_pmt_to_cas(ad, pmt);
-                    }
-
-                    if (pmt->state == PMT_STARTING)
-                        pmt->state = PMT_RUNNING;
-                }
-#endif
-                SPid *p = pids[stream_pid.pid];
-                if (p && p->pmt < 0) {
-                    p->pmt = pmt->id;
-                    p->is_decrypted = 0;
-                    LOGM("Found PMT %d active with pid %d while processing the "
-                         "PAT",
-                         pmt->id, stream_pid.pid);
-#ifndef DISABLE_TABLES
-                    if (!pmt_started)
-                        tables_add_pid(ad, pmt, p->pid);
-#endif
-                }
-            }
-        }
-
-        // non master PMTs should not be started
-        if (pmt->state == PMT_RUNNING && !is_active) {
-            LOG("Stopping started PMT %d: %s", pmt->id, pmt->name);
-            stop_pmt(pmt, ad);
+        pp = pids[pmt->pid];
+        ch[nch].pmt = pmt;
+        ch[nch].candidate = 1;
+        ch[nch].order = (pp && pp->order) ? pp->order : UINT32_MAX;
+        nch++;
+    }
+    auto pid_lookup = [&](int pid) {
+        return (pid >= 0 && pid < 8193) ? pids[pid] : nullptr;
+    };
+    auto pct_of = [&](SPMT *pmt) {
+        return pmt_completeness_pct(pmt, pid_lookup);
+    };
+    // Sort by order, then completeness, then drop later members
+    // duplicating an earlier stream set (stable keeps ties listed).
+    std::stable_sort(ch, ch + nch,
+                     [&](const SPmtChoice &lhs, const SPmtChoice &rhs) {
+                         return choice_outranks(lhs.order, pct_of(lhs.pmt),
+                                                rhs.order, pct_of(rhs.pmt));
+                     });
+    for (i = 0; i < nch; i++) {
+        int j;
+        if (!ch[i].candidate)
+            continue;
+        ch[i].pmt->best = 1;
+        for (j = i + 1; j < nch; j++) {
+            if (!ch[j].candidate)
+                continue;
+            if (!same_stream_pids(ch[i].pmt, ch[j].pmt))
+                continue;
+            ch[j].candidate = 0;
+            ch[j].pmt->best = 0;
         }
     }
+
+    // Stop old PMTs that are not in the new active set anymore.
+    for (i = 0; i < ad->active_pmts; i++) {
+        SPMT *pmt = get_pmt(ad->active_pmt[i]);
+        if (!pmt)
+            continue;
+        if (pmt->state != PMT_RUNNING && pmt->state != PMT_STARTING)
+            continue;
+        if (!pmt->best) {
+            LOG("Stopping started PMT %d: %s", pmt->id, pmt->name);
+            stop_pmt(pmt, ad);
+            release_pmt_claims(ad, pmt);
+        }
+    }
+
+    // Claim and start the set in the order decided above, so the
+    // winner takes free pids deterministically in one pass.
+    for (i = 0; i < nch; i++) {
+        SPMT *pmt = ch[i].pmt;
+        if (!ch[i].candidate)
+            continue;
+        int pct = pct_of(pmt);
+        for (const auto &sp : pmt->stream_pids) {
+            SPid *s = pids[sp.pid];
+            // Every stream (data included) is marked so the decrypt
+            // path finds an owner; only AV pid claims start the PMT.
+            if (!s || !pid_subscribed(ad, s) || s->pmt == pmt->id)
+                continue;
+            // Priority steals: take over from lower-sorted holders,
+            // never on a full tie (the holder keeps its claims).
+            SPMT *holder = s->pmt >= 0 ? get_pmt(s->pmt) : NULL;
+            if (holder) {
+                SPid *hp = pids[holder->pid];
+                uint32_t holder_order =
+                    (hp && hp->order) ? hp->order : UINT32_MAX;
+                if (!choice_outranks(ch[i].order, pct, holder_order,
+                                     pct_of(holder)))
+                    continue;
+                LOGM("PMT %d steals pid %d from PMT %d", pmt->id, sp.pid,
+                     s->pmt);
+            }
+            s->pmt = pmt->id;
+            s->is_decrypted = 0;
+            LOGM("PMT %d claimed pid %d", pmt->id, sp.pid);
+#ifndef DISABLE_TABLES
+            if (pmt->state != PMT_STOPPED)
+                tables_add_pid(ad, pmt, sp.pid);
+#endif
+        }
+        // A claimless member waits stopped but stays in the set: it is
+        // still the elected owner if its streams get subscribed later.
+        if (!holds_av_claim(ad, pids, pmt)) {
+            if (pmt->state == PMT_RUNNING || pmt->state == PMT_STARTING) {
+                stop_pmt(pmt, ad);
+                release_pmt_claims(ad, pmt);
+            }
+            continue;
+        }
+#ifndef DISABLE_TABLES
+        if (pmt->state == PMT_STOPPED)
+            start_pmt(pmt);
+        // No CA send here: start_active_pmts sends on the demux pass, so
+        // non-demux drivers must call it after electing.
+        if (pmt->state == PMT_STARTING)
+            pmt->state = PMT_RUNNING;
+#endif
+    }
+}
+
+// Demux-pass driver: re-run the election (parses never call update_pids)
+// then emit CAPMTs; pid batches elect but never send on their own.
+void start_active_pmts(adapter *ad) {
+    pmt_pid_updated_pids(ad);
+#ifndef DISABLE_TABLES
+    int n;
+    { // active_pmts is adapter state, written with ad->mutex held.
+        std::lock_guard<SMutex> adlock(ad->mutex);
+        n = ad->active_pmts;
+    }
+    for (int i = 0; i < n; i++) {
+        int pmt_id;
+        { // Never hold ad->mutex across the PMT lock below.
+            std::lock_guard<SMutex> adlock(ad->mutex);
+            pmt_id = ad->active_pmt[i];
+        }
+        SPMT *pmt = get_pmt(pmt_id);
+        if (!pmt)
+            continue;
+        if (pmt->state != PMT_RUNNING && pmt->state != PMT_STARTING)
+            continue;
+        int resend;
+        { // del_ca() clears the PMT masks from the socket thread
+            std::lock_guard<SMutex> lock(pmt->mutex);
+            resend = ad->ca_mask != (pmt->disabled_ca_mask | pmt->ca_mask);
+        }
+        if (resend)
+            send_pmt_to_cas(ad, pmt);
+    }
+#endif
 }
 
 void mark_pids_null(adapter *ad) {
@@ -1151,6 +1498,16 @@ void emulate_add_all_pids(adapter *ad) {
                     __FUNCTION__, stream_pid.pid, sid);
                 mark_pid_add(sid, ad->id, stream_pid.pid);
             }
+
+            // The ECMs, for clients that descramble themselves
+            for (int k = 0; k < pmt->caids; k++) {
+                int ecm_pid = pmt->ca[k]->pid;
+                if (ecm_pid >= 8191 || pids.count(MAKE_KEY(ecm_pid, sid)))
+                    continue;
+                LOG("%s: adding ECM pid %d sid %d to emulate all pids",
+                    __FUNCTION__, ecm_pid, sid);
+                mark_pid_add(sid, ad->id, ecm_pid);
+            }
         }
 
         for (auto fpid : EMU_PIDS_ALL_ENFORCED_PIDS_LIST) {
@@ -1195,8 +1552,6 @@ void stream_statistics(adapter *ad) {
 
         if (!pmt)
             continue;
-        if (get_pmt(pmt->master_pmt))
-            pmt = get_pmt(pmt->master_pmt);
 
         if (!pmt->global_start) {
             pmt->global_start = new std::unordered_map<uint64_t, int>();
@@ -1224,8 +1579,8 @@ void print_stream_statistics(SPMT *pmt) {
     pmt->local_start->clear();
 }
 #else
-inline void stream_statistics(adapter *ad) {}
-inline void print_stream_statistics(SPMT *pmt) {}
+inline void stream_statistics(adapter *) {}
+inline void print_stream_statistics(SPMT *) {}
 #endif
 
 int pmt_process_stream(adapter *ad) {
@@ -1273,47 +1628,48 @@ int pmt_process_stream(adapter *ad) {
     return 0;
 }
 
-int pmt_add(int adapter, int sid, int pmt_pid) {
+int pmt_add(int aid, int sid, int pmt_pid) {
 
-    SPMT *pmt;
-    std::lock_guard<SMutex> lock(pmts_mutex);
-    int i = find_new_id((void **)pmts, MAX_PMT);
-    if (i == -1) {
+    SPMT *pmt = pmts.obtain();
+    if (!pmt) {
         LOG_AND_RETURN(-1, "PMT buffer is full, could not add new pmts");
     }
-    if (!pmts[i]) {
-        pmts[i] = new SPMT();
-    }
-
-    pmt = pmts[i];
+    int i = pmt->id;
+    std::lock_guard<SMutex> lock(pmt->mutex);
 
     pmt->parity = -1;
     pmt->sid = sid;
     pmt->pid = pmt_pid;
-    pmt->adapter = adapter;
-    pmt->master_pmt = i;
-    pmt->id = i;
+    pmt->adapter = aid;
     pmt->update_cw = 1;
     pmt->blen = 0;
     pmt->last_update_cw = 0;
+    pmt->last_decrypt_ok = pmt->last_scrambled_pkt = 0;
+    pmt->undecrypted_since = 0;
+    pmt->undecrypted_pkts = 0;
     pmt->filter = -1;
-    pmt->enabled = 1;
     pmt->version = -1;
     pmt->state = PMT_STOPPED;
-    pmt->cw = NULL;
+    // PMT slots are reused: drop the previous key.
+    pmt->cw.store(nullptr);
     pmt->opaque = NULL;
-    pmt->ca_mask = pmt->disabled_ca_mask = 0;
+    pmt->ca_mask = pmt->disabled_ca_mask = pmt->ca_registered_mask = 0;
+    pmt->best = 0;
     pmt->batch = NULL;
     memset(pmt->name, 0, sizeof(pmt->name));
     memset(pmt->provider, 0, sizeof(pmt->provider));
+    // Slots are reused: drop the previous SDT state.
+    pmt->has_sdt = false;
+    pmt->sdt_service_type = pmt->sdt_running_status = pmt->sdt_ca_mode = 0;
+    pmt->sdt_eit_schedule = pmt->sdt_eit_pf = 0;
+    pmt->sdt_tsid = pmt->sdt_onid = 0;
     pmt->caids = 0;
     pmt->descriptors.clear();
 
-    if (i >= npmts)
-        npmts = i + 1;
+    pmt->enabled = 1;
 
-    LOG("returning new pmt %d for adapter %d, pmt pid %d, sid %d %04X", i,
-        adapter, pmt_pid, sid, sid);
+    LOG("returning new pmt %d for adapter %d, pmt pid %d, sid %d %04X", i, aid,
+        pmt_pid, sid, sid);
 
     return i;
 }
@@ -1321,7 +1677,6 @@ int pmt_add(int adapter, int sid, int pmt_pid) {
 int pmt_del(int id) {
     int i;
     SPMT *pmt;
-    int master_pmt;
     pmt = get_pmt(id);
     if (!pmt)
         return 0;
@@ -1329,20 +1684,22 @@ int pmt_del(int id) {
 #ifndef DISABLE_TABLES
     close_pmt_for_cas(get_adapter(pmt->adapter), pmt);
 #endif
-    std::lock_guard<SMutex> lock(pmts_mutex);
+    std::lock_guard<SMutex> lock(pmt->mutex);
     if (!pmt->enabled) {
         return 0;
     }
-    LOG("deleting PMT %d, master PMT %d, name %s ", pmt->id, pmt->master_pmt,
-        pmt->name);
-    master_pmt = pmt->master_pmt;
-
-    if (master_pmt == id) {
-        clear_cw_for_pmt(master_pmt, 0);
-        clear_cw_for_pmt(master_pmt, 1);
-    }
-
+    LOG("deleting PMT %d, name %s ", pmt->id, pmt->name);
     pmt->enabled = 0;
+    adapter *ad = get_adapter_nw(pmt->adapter);
+    if (ad)
+        release_pmt_claims(ad, pmt);
+
+    clear_cw_for_pmt(id, 0);
+    clear_cw_for_pmt(id, 1);
+
+    // Drop the decrypt pointer so cw_in_use() stops pinning the slot.
+    pmt->cw.store(nullptr);
+
     pmt->sid = 0;
     pmt->pid = 0;
     pmt->adapter = -1;
@@ -1350,42 +1707,60 @@ int pmt_del(int id) {
         del_filter(pmt->filter);
     pmt->filter = -1;
 
-    for (i = 0; i < pmt->caids; i++)
+    // Updates shrink caids while keeping entries for reuse: free all slots.
+    for (i = 0; i < MAX_CAID; i++)
         if (pmt->ca[i]) {
-            free(pmt->ca[i]);
+            delete pmt->ca[i];
             pmt->ca[i] = NULL;
         }
     pmt->caids = 0;
     pmt->descriptors.clear();
 
     pmt->stream_pids.clear();
-
-    i = MAX_PMT;
-    while (--i >= 0)
-        if (pmts[i] && pmts[i]->enabled)
-            break;
-    npmts = i + 1;
+    // Free last: teardown above must not overlap a reuse.
+    pmt->allocated = false;
 
     return 0;
+}
+
+// Frees owned sub-objects: CA entries plus the start maps.
+// batch points into batch_buffer, cw into the CW pool: untouched.
+struct_pmt::~struct_pmt() {
+    for (int j = 0; j < MAX_CAID; j++)
+        delete ca[j];
+    delete global_start;
+    delete local_start;
 }
 
 void cache_pmt_for_adapter(adapter *ad, SPMT *pmt) {
     if (!pmt)
         return;
-    int i;
 #ifndef DISABLE_TABLES
     close_pmt_for_cas(ad, pmt);
 #endif
-    pmt->state = PMT_CACHED;
-    pmt->disabled_ca_mask = 0;
-    pmt->ca_mask = 0;
-    for (i = 0; i < ad->active_pmts; i++)
-        if (ad->active_pmt[i] == pmt->id)
-            ad->active_pmt[i] = -1;
-
-    if (pmt->filter >= 0)
-        del_filter(pmt->filter);
-    pmt->filter = -1;
+    release_pmt_claims(ad, pmt);
+    // Same lock as the send path: removal tears these masks down,
+    // so it bumps the epoch to invalidate in-flight sets.
+    {
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        ca_teardown_epoch++;
+        pmt->disabled_ca_mask = 0;
+        pmt->ca_mask = 0;
+        pmt->ca_registered_mask = 0;
+        pmt->state = PMT_CACHED;
+    }
+    { // Never hold the PMT lock across the adapter lock.
+        std::lock_guard<SMutex> adlock(ad->mutex);
+        for (int j = 0; j < ad->active_pmts; j++)
+            if (ad->active_pmt[j] == pmt->id)
+                ad->active_pmt[j] = -1;
+    }
+    { // del_filter nests filter locks under the PMT lock.
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        if (pmt->filter >= 0)
+            del_filter(pmt->filter);
+        pmt->filter = -1;
+    }
 }
 
 int cache_pmts_for_adapter(int aid) {
@@ -1421,38 +1796,20 @@ void clear_pmt_for_adapter(int aid) {
     return;
 }
 
-SPMT *get_pmt_for_sid(int aid, int sid) {
-    int i;
-    adapter *ad = get_adapter(aid);
-    if (!ad)
-        return NULL;
-    for (i = 0; i < ad->active_pmts; i++) {
-        int p = ad->active_pmt[i];
-        SPMT *pmt = get_pmt(p);
-        if (pmt && pmt->sid == sid)
-            return pmt;
-    }
-    return NULL;
-}
-
 SPMT *get_all_pmt_for_sid(int aid, int sid) {
-    int i;
     adapter *ad = get_adapter(aid);
     if (!ad)
         return NULL;
-    for (i = 0; i < npmts; i++)
-        if (pmts[i] && pmts[i]->enabled && pmts[i]->adapter == aid &&
-            pmts[i]->sid == sid)
-            return pmts[i];
+    for (SPMT *pmt : pmts)
+        if (pmt->adapter == aid && pmt->sid == sid)
+            return pmt;
     return NULL;
 }
 
 SPMT *get_pmt_for_sid_pid(int aid, int sid, int pid) {
-    int i;
-    for (i = 0; i < npmts; i++)
-        if (pmts[i] && pmts[i]->enabled && pmts[i]->adapter == aid &&
-            pmts[i]->sid == sid && pmts[i]->pid == pid)
-            return pmts[i];
+    for (SPMT *pmt : pmts)
+        if (pmt->adapter == aid && pmt->sid == sid && pmt->pid == pid)
+            return pmt;
     return NULL;
 }
 
@@ -1508,7 +1865,7 @@ int assemble_normal(SFilter *f, uint8_t *b) {
                        "%02X %02X %02X %02X %02X]",
                        f->pos, pid, b[0], b[1], b[2], b[3], b[4], b[5]);
 
-    memcpy(f->data + f->pos, b + start, left);
+    memcpy(f->data + f->pos, b + start, static_cast<size_t>(left));
     f->pos += left;
 
     f->len = ((f->data[1] & 0xF) << 8) + f->data[2];
@@ -1538,7 +1895,7 @@ int assemble_packet(SFilter *f, uint8_t *b) {
                 0,
                 "assemble_packet: CRC check: flags %d len %d not valid "
                 "for pid %d [%02X %02X %02X %02X %02X %02X]",
-                f->flags, len, pid, b[0], b[1], b[2], b[3], b[4], b[5]);
+                f->flags.load(), len, pid, b[0], b[1], b[2], b[3], b[4], b[5]);
         crc = crc_32(b, len - 4);
         copy32r(current_crc, b, len - 4);
         if (crc != current_crc) {
@@ -1561,6 +1918,11 @@ void pmt_add_active_pmt(adapter *ad, int pmt_id) {
         if (ad->active_pmt[i] == pmt_id)
             is_added = 1;
     if (!is_added) {
+        if (ad->active_pmts >= MAX_PMT_FOR_ADAPTER) {
+            LOG("adapter %d active PMT list full, dropping PMT %d", ad->id,
+                pmt_id);
+            return;
+        }
         ad->active_pmt[ad->active_pmts++] = pmt_id;
         if (pmt->state == PMT_CACHED)
             pmt->state = PMT_STOPPED;
@@ -1572,7 +1934,6 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
     adapter *ad = (adapter *)opaque;
     uint8_t new_filter[FILTER_SIZE], new_mask[FILTER_SIZE];
     uint8_t seen_pmts[MAX_PMT];
-    int new_version = 0;
     pat_len = len - 4; // remove crc
     tid = b[3] * 256 + b[4];
     ver = (b[5] & 0x3e) >> 1;
@@ -1596,7 +1957,6 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
     if (ad->pat_processed && ad->transponder_id == tid && ad->pat_ver != ver) {
         LOG("PAT AD %d new version for transponder %d, version %d", ad->id,
             ad->transponder_id, ver);
-        new_version = 1;
     }
 
     if (ad->pat_processed && ad->transponder_id != tid) {
@@ -1635,7 +1995,7 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
         LOG("Adapter %d, PMT %d sid %d (%04X), pid %d", ad->id,
             existing_pmt ? existing_pmt->id : -1, sid, sid, pid);
 
-        if (new_version && existing_pmt)
+        if (existing_pmt)
             seen_pmts[existing_pmt->id] = 1;
 
         if (sid > 0) {
@@ -1652,39 +2012,44 @@ int process_pat(int filter, unsigned char *b, int len, void *opaque) {
                 new_mask[1] = 0xFF;
                 new_filter[2] = b[i + 1];
                 new_mask[2] = 0xFF;
-                add_filter_mask(ad->id, pid, (void *)process_pmt, pmt,
-                                opts.pmt_scan && (existing_pmt == NULL)
-                                    ? FILTER_ADD_REMOVE | FILTER_CRC
-                                    : 0,
-                                new_filter, new_mask);
+                int fid =
+                    add_filter_mask(ad->id, pid, (void *)process_pmt, pmt,
+                                    opts.pmt_scan && (existing_pmt == NULL)
+                                        ? FILTER_ADD_REMOVE | FILTER_CRC
+                                        : 0,
+                                    new_filter, new_mask);
+                // A revived PMT keeps everything but its filter: hand the new
+                // one over now so it can start straight away.
+                if (pmt && fid >= 0)
+                    pmt->filter = fid;
             }
             if (pmt_id >= 0)
                 seen_pmts[pmt_id] = 1;
         }
     }
 
-    if (new_version) {
-        for (i = 0; i < npmts; i++)
-            if (pmts[i] && pmts[i]->enabled && pmts[i]->adapter == ad->id &&
-                seen_pmts[i] == 0) {
-                LOG("Caching PMT %d (%s) and filter %d as it is not "
-                    "present in the new PAT",
-                    i, pmts[i]->name, pmts[i]->filter);
-                if (ad->type == ADAPTER_CI) {
-                    // Do not cache PMTs for CI adapters as they are being
-                    // re-generated very often (on channel change)
-                    pmt_del(i);
-                } else
-                    cache_pmt_for_adapter(ad, pmts[i]);
-            }
-    }
+    // A PMT missing from the PAT is never stopped by the election, so
+    // retire its CA registration here (cached PMTs hold none).
+    for (SPMT *pmt : pmts)
+        if (pmt->adapter == ad->id && pmt->state != PMT_CACHED &&
+            seen_pmts[pmt->id] == 0) {
+            LOG("Caching PMT %d (%s) and filter %d as it is not "
+                "present in the new PAT",
+                pmt->id, pmt->name, pmt->filter);
+            if (ad->type == ADAPTER_CI) {
+                // Do not cache PMTs for CI adapters as they are being
+                // re-generated very often (on channel change)
+                pmt_del(pmt->id);
+            } else
+                cache_pmt_for_adapter(ad, pmt);
+        }
 
     update_pids(ad->id);
     ad->pat_processed = 1;
     return 0;
 }
 
-int pmt_caid_exist(SPMT *pmt, uint16_t caid, uint16_t capid) {
+int pmt_caid_exist(SPMT *pmt, int caid, int capid) {
     int i;
 
     for (i = 0; i < pmt->caids; i++) {
@@ -1705,8 +2070,10 @@ int is_ac3_es(unsigned char *es, int len) {
     return isAC3;
 }
 
-void pmt_add_caid(SPMT *pmt, uint16_t caid, uint16_t capid, uint8_t *data,
-                  int len) {
+void pmt_add_caid(SPMT *pmt, int caid, int capid, uint8_t *data, int len) {
+    // Whole function: teardown races both the descriptor append
+    // below and the mask reset, so cover both with one guard.
+    std::lock_guard<SMutex> lock(pmt->mutex);
     if (pmt_caid_exist(pmt, caid, capid)) {
         LOGM("%s: CAID %04X CAPID %d already exists in PMT %d", __FUNCTION__,
              caid, capid, pmt->id);
@@ -1716,24 +2083,32 @@ void pmt_add_caid(SPMT *pmt, uint16_t caid, uint16_t capid, uint8_t *data,
         LOG("Too many CAIDs for pmt %d, discarding %04X", pmt->id, caid);
         return;
     }
+    // A short descriptor has no valid CAID/PID either: skip it instead
+    // of copying a negative length below.
+    if (len < 0) {
+        LOG("PMT %d discarding CA descriptor with length %d", pmt->id, len);
+        return;
+    }
 
     LOG("PMT %d PI pos %d caid %04X => pid %04X (%d), index %d", pmt->id,
         pmt->caids + 1, caid, capid, capid, pmt->caids);
 
+    // Updates reuse the entry, so its private data is sized on every copy
     if (!pmt->ca[pmt->caids])
-        pmt->ca[pmt->caids] = (SPMTCA *)malloc(sizeof(SPMTCA) + len);
-    if (!pmt->ca[pmt->caids]) {
-        LOG("Failed to allocate memory for CAID %04X", caid);
-        return;
-    }
+        pmt->ca[pmt->caids] = new SPMTCA();
 
     pmt->ca[pmt->caids]->id = caid;
     pmt->ca[pmt->caids]->pid = capid;
-    pmt->ca[pmt->caids]->private_data_len = len;
-    memcpy(pmt->ca[pmt->caids]->private_data, data,
-           pmt->ca[pmt->caids]->private_data_len);
+    // Null/empty input is valid: clear instead of forming a null
+    // range, and drop stale bytes on the entry-reuse path.
+    if (len > 0 && data)
+        pmt->ca[pmt->caids]->private_data.assign(data, data + len);
+    else
+        pmt->ca[pmt->caids]->private_data.clear();
     pmt->caids++;
-    pmt->ca_mask = 0; // force sending the PMT to all CAs
+    // Force a re-send; same demux thread as the send path, so no
+    // epoch bump is needed (unlike cross-thread clearers).
+    pmt->ca_mask = 0;
     pmt->disabled_ca_mask = 0;
 }
 
@@ -1804,41 +2179,22 @@ void pmt_add_stream_pid_descriptors(SPMT *pmt, SStreamPid &sp,
     }
 }
 
-int get_master_pmt_for_pid(adapter *ad, int pid) {
-    int i;
-    SPMT *pmt;
-    for (i = 0; i < ad->active_pmts; i++) {
-        pmt = get_pmt(ad->active_pmt[i]);
-        if (pmt && pmt->master_pmt == pmt->id) {
-            DEBUGM("searching pid %d ad %d in pmt %d, active pids %d", pid,
-                   ad->id, pmt->id, pmt->stream_pids.size());
-            for (const auto &stream_pid : pmt->stream_pids) {
-                DEBUGM("comparing with pid %d", stream_pid.pid);
-                if (stream_pid.pid == pid &&
-                    (stream_pid.is_video || stream_pid.is_audio)) {
-                    LOGM("%s: ad %d found pid %d in master pmt %d",
-                         __FUNCTION__, ad->id, pid, pmt->master_pmt);
-                    return pmt->master_pmt;
-                }
-            }
-        }
-    }
-    LOGM("%s: no pmt found for pid %d adapter %d", __FUNCTION__, pid, ad->id);
-    return -1;
-}
-
-int pmt_add_stream_pid(SPMT *pmt, int pid, int type, bool is_audio,
-                       bool is_video) {
-    pmt->stream_pids.push_back(
-        {.type = type, .pid = pid, .is_audio = is_audio, .is_video = is_video});
+size_t pmt_add_stream_pid(SPMT *pmt, int pid, uint8_t type, bool is_audio,
+                          bool is_video) {
+    pmt->stream_pids.push_back({.type = type,
+                                .pid = pid,
+                                .is_audio = is_audio,
+                                .is_video = is_video,
+                                .descriptors = {}});
 
     return pmt->stream_pids.size() - 1;
 }
 
-int process_pmt(int filter, unsigned char *b, int len, void *opaque) {
+int process_pmt(int filter, unsigned char *b, int, void *opaque) {
     int pi_len = 0, isAC3, pmt_len = 0, i, es_len, ver, pcr_pid = 0;
     unsigned char *pmt_b, *pi;
-    int pid, spid, stype, sid;
+    int pid, spid, sid;
+    uint8_t stype;
     SPid *p;
     SFilter *f;
     adapter *ad = NULL;
@@ -1874,33 +2230,39 @@ int process_pmt(int filter, unsigned char *b, int len, void *opaque) {
     if (pmt->version == ver) {
         // Already processed
         return 0;
-    } else
-        // In case of PMT update, just stop the PMT before processing the
-        // update
-        stop_pmt(pmt, ad);
+    }
 
     if (!(p = find_pid(ad->id, pid)))
         return -1;
+
+    // A running PMT keeps its state and claims; the parse clears the
+    // send masks so the CAs get an update=1 re-send on the next pass.
+    int was_running = pmt->state == PMT_RUNNING || pmt->state == PMT_STARTING;
+    int old_registered = 0;
+    if (was_running)
+        old_registered = pmt->ca_registered_mask;
+    else
+        release_pmt_claims(ad, pmt);
+    reset_pmt_ca(pmt);
 
     pmt_len = ((b[1] & 0xF) << 8) + b[2];
     pi_len = ((b[10] & 0xF) << 8) + b[11];
     pcr_pid = ((b[8] & 0x1F) << 8) + b[9];
 
+    int old_ver = pmt->version;
     pmt->sid = sid;
     pmt->version = ver;
     pmt->pcr_pid = pcr_pid;
 
-    LOG("new PMT %d AD %d, pid: %04X (%d), filter %d, len %d, pi_len %d, ver "
-        "%d, pcr "
-        "%d, "
-        "sid "
-        "%04X "
-        "(%d) %s %s",
+    LOG("new PMT %d AD %d, pid: %04X (%d), filter %d, len %d, pi_len %d, "
+        "ver %d, pcr %d, sid %04X (%d)%s%s%s",
         pmt->id, ad->id, pid, pid, filter, pmt_len, pi_len, ver, pcr_pid,
-        pmt->sid, pmt->sid, pmt->name[0] ? "channel:" : "", pmt->name);
+        pmt->sid, pmt->sid, pmt->name[0] ? " channel: " : "", pmt->name,
+        old_ver != -1 && old_ver != ver ? " UPDATE" : "");
     pi = b + 12;
     pmt_b = b + 3;
 
+    pmt->descriptors.clear();
     pmt->stream_pids.clear();
 
     // Add PMT level desciptors from program info
@@ -1925,9 +2287,8 @@ int process_pmt(int filter, unsigned char *b, int len, void *opaque) {
             (stype == 2) || (stype == 27) || (stype == 36) || (stype == 15);
         bool is_audio = isAC3 || (stype == 3) || (stype == 4) || (stype == 17);
 
-        int stream_pid_id =
+        size_t stream_pid_id =
             pmt_add_stream_pid(pmt, spid, stype, is_audio, is_video);
-        int opmt = get_master_pmt_for_pid(ad, spid);
 
         LOG("PMT pid %d - stream pid %04X (%d), type %d%s, es_len %d, pos "
             "%d, "
@@ -1945,27 +2306,33 @@ int process_pmt(int filter, unsigned char *b, int len, void *opaque) {
             continue;
 
         // Add stream-level descriptors from elementary stream info
-        if (stream_pid_id >= 0)
-            pmt_add_stream_pid_descriptors(pmt, pmt->stream_pids[stream_pid_id],
-                                           pmt_b + i + 5, es_len);
-
-        if (opmt != -1 && opmt != pmt->master_pmt) {
-            pmt->master_pmt = opmt;
-            LOG("PMT %d, master pmt set to %d", pmt->id, opmt);
-        }
+        pmt_add_stream_pid_descriptors(pmt, pmt->stream_pids[stream_pid_id],
+                                       pmt_b + i + 5, es_len);
     }
     // Add the PCR pid if it's independent
     if (pcr_pid > 0 && pcr_pid < 8191)
         pmt_add_stream_pid(pmt, pcr_pid, 0, false, false);
 
-    SPMT *master = get_pmt(pmt->master_pmt);
-    if (pmt->caids && master && master != pmt) {
-        int i;
-        for (i = 0; i < pmt->caids; i++)
-            pmt_add_caid(master, pmt->ca[i]->id, pmt->ca[i]->pid,
-                         pmt->ca[i]->private_data,
-                         pmt->ca[i]->private_data_len);
+    if (was_running) {
+        // Every new version re-sends with update=1; each CA skips
+        // identical work itself.
+        pmt->ca_registered_mask = old_registered;
+        if (pmt->caids == 0) {
+            // Newly FTA: nothing to re-send, so release the
+            // stale CA registrations instead of leaking them.
+#ifndef DISABLE_TABLES
+            close_pmt_for_cas(ad, pmt);
+#endif
+        } else {
+            pmt->ca_mask = 0;
+            pmt->disabled_ca_mask = 0;
+        }
     }
+
+    // Late parse handover: a pid below may be owned by a running PMT
+    // subscribed after this one. Stop it; this PMT starts next pass.
+    if (is_pmt_subscribed(ad, pmt))
+        handover_claims_from_lower_priority(ad, pmt);
 
     if (!pmt->state)
         set_filter_flags(filter, 0);
@@ -1973,7 +2340,7 @@ int process_pmt(int filter, unsigned char *b, int len, void *opaque) {
     return 0;
 }
 
-int process_sdt(int filter, unsigned char *sdt, int len, void *opaque) {
+int process_sdt(int, unsigned char *sdt, int, void *opaque) {
     int i, j, tsid, sdt_len, sid, desc_loop_len, desc_len, status;
     SPMT *pmt;
     unsigned char *b;
@@ -2003,41 +2370,53 @@ int process_sdt(int filter, unsigned char *sdt, int len, void *opaque) {
             DEBUGM("%s: no PMT found for sid %d (%X)", __FUNCTION__, sid, sid);
             continue;
         }
+        pmt->sdt_running_status = (b[3] >> 5) & 0x7;
+        pmt->sdt_ca_mode = (b[3] >> 4) & 0x1;
+        pmt->sdt_eit_schedule = (b[2] >> 1) & 0x1;
+        pmt->sdt_eit_pf = b[2] & 0x1;
+        pmt->sdt_tsid = tsid;
+        pmt->sdt_onid = sdt[8] * 256 + sdt[9];
+        pmt->has_sdt = true;
         for (j = 5; j < desc_loop_len; j += desc_len) {
             unsigned char *c = b + j;
             desc_len = c[1];
             desc_len += 2;
-            if (c[0] == 0x48 && !pmt->name[0]) {
-                int name_size = sizeof(pmt->name) - 1;
-                c += 3;
-                dvb_get_string(pmt->provider, name_size, c + 1, c[0]);
-                c += c[0] + 1;
-                dvb_get_string(pmt->name, name_size, c + 1, c[0]);
-                LOG("SDT PMT %d: name %s provider %s, sid: %d (%X)", pmt->id,
-                    pmt->name, pmt->provider, sid, sid);
+            if (c[0] == 0x48) {
+                pmt->sdt_service_type = c[2];
+                if (!pmt->name[0]) {
+                    size_t name_size = sizeof(pmt->name) - 1;
+                    c += 3;
+                    dvb_get_string(pmt->provider, name_size, c + 1, c[0]);
+                    c += c[0] + 1;
+                    dvb_get_string(pmt->name, name_size, c + 1, c[0]);
+                    LOG("SDT PMT %d: name %s provider %s, sid: %d (%X)",
+                        pmt->id, pmt->name, pmt->provider, sid, sid);
+                }
             }
         }
     }
     return 0;
 }
 
-void start_pmt(SPMT *pmt, adapter *ad) {
-    LOGM("starting PMT %d master %d, pid %d, sid %d, filter %d for channel: %s",
-         pmt->id, pmt->master_pmt, pmt->pid, pmt->sid, pmt->filter, pmt->name);
+void start_pmt(SPMT *pmt) {
+    LOGM("starting PMT %d, pid %d, sid %d, filter %d for channel: %s", pmt->id,
+         pmt->pid, pmt->sid, pmt->filter, pmt->name);
     pmt->state = PMT_STARTING;
     pmt->start_time = getTick();
+    pmt->last_decrypt_ok = pmt->last_scrambled_pkt = 0;
+    pmt->undecrypted_since = 0;
+    pmt->undecrypted_pkts = 0;
 
-    // do not call send_pmt_to_cas to allow all the slave PMTs to be read
-    // when the master PMT is being sent next time, it will actually making
-    // it to all CAs
-    set_filter_flags(pmt->filter, FILTER_ADD_REMOVE | FILTER_CRC);
+    // No ADD_REMOVE: the client subscription holds the pid in the demux,
+    // so the last unsubscribe deletes it; the CA send follows on the pass.
+    set_filter_flags(pmt->filter, FILTER_CRC);
 }
 
-void stop_pmt(SPMT *pmt, adapter *ad) {
+void stop_pmt(SPMT *pmt, [[maybe_unused]] adapter *ad) {
     if (!pmt->state)
         return;
-    LOGM("stopping PMT %d pid %d sid %d master %d filter %d for channel %s",
-         pmt->id, pmt->pid, pmt->sid, pmt->master_pmt, pmt->filter, pmt->name);
+    LOGM("stopping PMT %d pid %d sid %d filter %d for channel %s", pmt->id,
+         pmt->pid, pmt->sid, pmt->filter, pmt->name);
     pmt->state = PMT_STOPPING;
     set_filter_flags(pmt->filter, 0);
 #ifndef DISABLE_TABLES
@@ -2047,7 +2426,7 @@ void stop_pmt(SPMT *pmt, adapter *ad) {
     print_stream_statistics(pmt);
 }
 
-void pmt_pid_add(adapter *ad, int pid, int existing) {
+void pmt_pid_add(adapter *ad, int pid) {
     SPid *cp;
     if (!ad)
         return;
@@ -2059,30 +2438,40 @@ void pmt_pid_add(adapter *ad, int pid, int existing) {
 }
 
 void pmt_pid_del(adapter *ad, int pid) {
-    int ep;
+    int ep, i;
     SPid *p;
     if (!ad) // || ad->do_tune)
         return;
 
     // filter code
 
-    int i;
     p = find_pid(ad->id, pid);
     if (!p)
         return;
+    // Own pid deleted: keep while AV stays, the election steals for rivals.
+    for (i = 0; i < ad->active_pmts; i++) {
+        SPMT *own = get_pmt(ad->active_pmt[i]);
+        if (own && own->pid == pid &&
+            (own->state == PMT_RUNNING || own->state == PMT_STARTING)) {
+            if (has_live_av(ad, own)) {
+                LOG("PMT %d keeps running without pid %d", own->id, pid);
+                continue;
+            }
+            stop_pmt(own, ad);
+            release_pmt_claims(ad, own);
+        }
+    }
     SPMT *pmt = get_pmt(p->pmt);
     if (pmt)
-        LOGM("%s: pid %d adapter %d pmt %d, master %d, channel %s",
-             __FUNCTION__, pid, ad->id, p->pmt, pmt->master_pmt, pmt->name)
+        LOGM("%s: pid %d adapter %d pmt %d, channel %s", __FUNCTION__, pid,
+             ad->id, p->pmt, pmt->name)
     else
         return;
 
 #ifndef DISABLE_TABLES
-    for (i = 0; i < ad->active_pmts; i++) {
-        SPMT *pmt2 = get_pmt(ad->active_pmt[i]);
-        if (pmt2 && pmt2->master_pmt == pmt->master_pmt && pmt2->state)
-            tables_del_pid(ad, pmt2, pid);
-    }
+    // Tolerates stale claims (update dropped the pid): the stop check
+    // below runs over current streams either way.
+    tables_del_pid(ad, pmt, pid);
 #endif
 
     ep = 0;
@@ -2095,19 +2484,20 @@ void pmt_pid_del(adapter *ad, int pid) {
         }
     }
 
-    // stop only master PMT
-    if (!ep)
+    if (!ep) {
         stop_pmt(pmt, ad);
+        release_pmt_claims(ad, pmt);
+    }
 }
 
-int pmt_init_device(adapter *ad) {
+int pmt_init_device([[maybe_unused]] adapter *ad) {
 #ifndef DISABLE_TABLES
     tables_init_device(ad);
 #endif
     return 0;
 }
 
-int pmt_close_device(adapter *ad) {
+int pmt_close_device([[maybe_unused]] adapter *ad) {
 #ifndef DISABLE_TABLES
     tables_close_device(ad);
 #endif
@@ -2126,7 +2516,8 @@ int pmt_tune(adapter *ad) {
     return 0;
 }
 
-int pmt_add_ca_descriptor(SPMT *pmt, uint8_t *buf, int ca_id) {
+int pmt_add_ca_descriptor(SPMT *pmt, uint8_t *buf, int buf_len,
+                          [[maybe_unused]] int ca_id) {
     int i, len = 0;
     for (i = 0; i < pmt->caids; i++) {
 #ifndef DISABLE_TABLES
@@ -2136,12 +2527,19 @@ int pmt_add_ca_descriptor(SPMT *pmt, uint8_t *buf, int ca_id) {
             continue;
         }
 #endif
-        int private_data_len = pmt->ca[i]->private_data_len;
+        int private_data_len =
+            static_cast<int>(pmt->ca[i]->private_data.size());
+        if (len + 6 + private_data_len > buf_len) {
+            LOG("PMT %d CA descriptor %d does not fit, truncating at %d",
+                pmt->id, i, len);
+            break;
+        }
         buf[len] = 0x09;
-        buf[len + 1] = 0x04 + private_data_len;
+        buf[len + 1] = static_cast<uint8_t>(0x04 + private_data_len);
         copy16(buf, len + 2, pmt->ca[i]->id);
         copy16(buf, len + 4, pmt->ca[i]->pid);
-        memcpy(buf + len + 6, pmt->ca[i]->private_data, private_data_len);
+        std::copy_n(pmt->ca[i]->private_data.data(), private_data_len,
+                    buf + len + 6);
         len += 6 + private_data_len;
         LOGM("PMT %d added caid %04X, pid %04X, pos %d", pmt->id,
              pmt->ca[i]->id, pmt->ca[i]->pid, len);
@@ -2189,50 +2587,11 @@ char *get_pmt_for_adapter(int aid, char *dest, int max_size) {
     return dest;
 }
 
-void free_all_pmts() {
-    int i, j;
-    std::lock_guard<SMutex> lock(pmts_mutex);
-    for (i = 0; i < MAX_PMT; i++) {
-        if (pmts[i]) {
-            for (j = 0; j < pmts[i]->caids; j++) {
-                if (pmts[i]->ca[j]) {
-                    free(pmts[i]->ca[j]);
-                    pmts[i]->ca[j] = NULL;
-                }
-            }
-            pmts[i]->caids = 0;
-            pmts[i]->descriptors.clear();
-
-            pmts[i]->stream_pids.clear();
-
-            delete pmts[i];
-            pmts[i] = NULL;
-        }
-    }
-}
-
-void free_filters() {
-    int i;
-    for (i = 0; i < MAX_FILTERS; i++)
-        if (filters[i]) {
-            delete filters[i];
-        }
-}
-
 int pmt_init() {
     init_algo();
 #ifndef DISABLE_TABLES
     tables_init();
 #endif
-    return 0;
-}
-
-int pmt_destroy() {
-#ifndef DISABLE_TABLES
-    tables_destroy();
-#endif
-    free_all_pmts();
-    free_filters();
     return 0;
 }
 

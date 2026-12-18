@@ -120,10 +120,11 @@ satipc *get_satip1(int aid, const char *file, int line) {
             return;                                                            \
     }
 
-int http_request(adapter *ad, char *url, const char *method, int force);
+int http_request(adapter *ad, char *url, const char *method);
 
 int satipc_request(adapter *ad);
-void set_adapter_signal(adapter *ad, char *b, int rlen);
+int satipc_send_teardown(adapter *ad, satipc *sip);
+void set_adapter_signal(adapter *ad, char *b);
 
 void handle_client_capabilities(satipc *sip, char *buf) {
     char *sep = strstr(buf, "minisatip");
@@ -146,33 +147,59 @@ void handle_client_capabilities(satipc *sip, char *buf) {
     }
 }
 
+// Finds a text/parameters body line (spec 3.5.14: Out-of-Range, No-More).
+static const char *rtsp_body_param(const char *buf, const char *name) {
+    const char *body = strstr(buf, "\r\n\r\n");
+    if (!body)
+        return nullptr;
+    return strstr(body + 4, name);
+}
+
+// Fatal rejection: release the server session and park the adapter.
+// A later tune() clears ad->err and starts over.
+static void satipc_give_up(adapter *ad, satipc *sip, int rc) {
+    if (sip->stream_id != -1) {
+        sip->state = SATIP_STATE_TEARDOWN;
+        satipc_send_teardown(ad, sip);
+    } else {
+        sip->state = SATIP_STATE_INACTIVE;
+    }
+    ad->err = 1;
+    LOG("satipc %d: request failed fatally (rc %d)", sip->id, rc);
+}
+
 // This could be the response of a both SETUP or PLAY
 int satipc_handle_setup(adapter *ad, satipc *sip, char *buf) {
-    char *arg[100], *sess, *es, *sid, *timeout;
-    int la, i;
+    size_t i;
+    char *timeout;
 
     if ((timeout = strstr(buf, "timeout="))) {
         int tmout;
         timeout += strlen("timeout=");
-        tmout = map_intd(timeout, NULL, 30);
+        tmout = parse_int(timeout, 30);
         sockets_timeout(ad->fe_sock, tmout * 500); // 2 times 30s
         sip->timeout_ms = tmout * 1000;
     }
-    la = split(arg, buf, ARRAY_SIZE(arg), ' ');
-    sess = NULL;
-    sid = NULL;
-    for (i = 0; i < la; i++)
-        if (strncasecmp("Session:", arg[i], 8) == 0)
+
+    auto arg = split(std::string_view(buf), ' ');
+
+    std::string_view sess;
+    std::string_view sid;
+    for (i = 0; i < arg.size(); i++)
+        if (starts_with_case_insensitive(arg[i], "Session:"))
             sess = header_parameter(arg, i);
-        else if (strncasecmp("com.ses.streamID:", arg[i], 17) == 0)
+        else if (starts_with_case_insensitive(arg[i], "com.ses.streamID:"))
             sid = header_parameter(arg, i);
 
-    if (!ad->err && sid && sess) {
-        if ((es = strchr(sess, ';')))
-            *es = 0;
-        safe_strncpy(sip->session, sess);
-        if (sid && sip->stream_id == -1)
-            sip->stream_id = map_int(sid, NULL);
+    if (!ad->err && !sid.empty() && !sess.empty()) {
+        std::string sess_str(sess);
+        size_t semi = sess_str.find(';');
+        if (semi != std::string::npos) {
+            sess_str = sess_str.substr(0, semi);
+        }
+        safe_strncpy(sip->session, sess_str.c_str());
+        if (sip->stream_id == -1)
+            sip->stream_id = parse_int(sid);
         LOG("satipc: session set for adapter %d to %s with stream_id %d",
             ad->id, sip->session, sip->stream_id);
     }
@@ -195,7 +222,8 @@ int satipc_handle_play(adapter *ad, satipc *sip) {
 }
 
 int satipc_reply(sockets *s) {
-    int rlen = s->rlen;
+    if (!s->rlen) // nothing buffered (EOF), nothing to parse
+        return 0;
     adapter *ad;
     satipc *sip;
     char *sep;
@@ -203,10 +231,12 @@ int satipc_reply(sockets *s) {
     int rc = 0;
     __attribute__((unused)) int rv;
     get_ad_and_sipr(s->sid, 1);
+    // tune(), update_pids() and satipc_commit() change this state under it
+    std::lock_guard<SMutex> lock(ad->mutex);
 
     if (!is_rtsp_response((char *)s->buf, s->rlen)) {
         set_socket_new_buffer(s->id, 10240);
-        LOG("satipc: RTSP header not complete: %d len %d\n%s", s->id,
+        LOG("satipc: RTSP header not complete: %d len %zu\n%s", s->id,
             strlen((const char *)s->buf), s->buf);
         return 0;
     }
@@ -216,7 +246,7 @@ int satipc_reply(sockets *s) {
     // Parse RTSP return code
     sep = strstr((char *)s->buf, "RTSP/1.0");
     if (sep)
-        rc = map_intd(sep + 9, NULL, 0);
+        rc = parse_int(sep + 9);
 
     LOG("satipc_reply (adapter %d): sock %d (receiving from handle %d, state "
         "%d): "
@@ -228,7 +258,7 @@ int satipc_reply(sockets *s) {
     handle_client_capabilities(sip, (char *)s->buf);
 
     if (sip->last_cmd == RTSP_DESCRIBE) {
-        set_adapter_signal(ad, (char *)s->buf, rlen);
+        set_adapter_signal(ad, (char *)s->buf);
     }
 
     sip->expect_reply = false;
@@ -236,14 +266,18 @@ int satipc_reply(sockets *s) {
     // Fritzbox did reply 408 when mtype is missing
     if (rc == 408) {
         sip->state = SATIP_STATE_SETUP;
+        sip->force_pids = true; // resend full pids, deltas are lost
         sip->last_setup = -10000;
         // quirk for Aurora client missing mtype
-        if (ad->tp.mtype == QAM_AUTO)
+        if (ad->tp.mtype.value_or(QAM_AUTO) == QAM_AUTO)
             ad->tp.mtype = QAM_256;
     }
 
     if (rc == 404) {
-        sip->state = SATIP_STATE_SETUP;
+        // Session is gone server-side: start over, unless we gave up
+        sip->state = ad->err ? SATIP_STATE_INACTIVE : SATIP_STATE_SETUP;
+        if (!ad->err)
+            sip->force_pids = true; // resend full pids, deltas are lost
     }
 
     // quirk for Geniatech EyeTV Netstream 4C when fe=x is in the URL
@@ -251,9 +285,45 @@ int satipc_reply(sockets *s) {
         if (ad->sys[0] == SYS_DVBC_ANNEX_A || ad->sys[0] == SYS_DVBC2)
             sip->satip_fe = 0;
 
-    if (rc == 454 || rc == 503 || rc == 405 || rc == 400) {
-        sip->state = SATIP_STATE_SETUP;
-        sip->last_setup = -10000;
+    if (rc == 454) {
+        // Session expired server-side: start over, unless we gave up
+        sip->state = ad->err ? SATIP_STATE_INACTIVE : SATIP_STATE_SETUP;
+        if (!ad->err)
+            sip->force_pids = true; // resend full pids, deltas are lost
+    } else if (rc == 403 || rc == 500) {
+        // Permanent refusal (bad params / broken server): identical
+        // retries are futile, so release the session and give up.
+        if (rc == 403) {
+            if (const char *oor =
+                    rtsp_body_param((char *)s->buf, "Out-of-Range:")) {
+                char attrs[96];
+                snprintf(attrs, sizeof(attrs), "%.*s",
+                         (int)strcspn(oor, "\r\n"), oor);
+                LOG("satipc %d: server reports %s", sip->id, attrs);
+            }
+        }
+        satipc_give_up(ad, sip, rc);
+    } else if (rc == 503 || rc == 405 || rc == 400) {
+        const char *nomore =
+            rc == 503 ? rtsp_body_param((char *)s->buf, "No-More:") : nullptr;
+        if (nomore && strstr(nomore, "pids")) {
+            // Server cannot take our pid list: retrying it is futile.
+            satipc_give_up(ad, sip, rc);
+        } else {
+            // Server refuses the request: release the session if any, then
+            // retry like a session loss, unless we gave up (#904)
+            if (ad->err) {
+                sip->state = SATIP_STATE_INACTIVE;
+            } else if (sip->stream_id != -1) {
+                sip->state = SATIP_STATE_TEARDOWN;
+                satipc_send_teardown(ad, sip);
+            } else {
+                sip->state = SATIP_STATE_SETUP;
+            }
+            if (!ad->err)
+                sip->force_pids = true; // resend full pids, deltas are lost
+            LOG("satipc %d: request rejected (rc %d), retrying", sip->id, rc);
+        }
     } else if (rc != 200) {
         if (rc != 0) // AVM Fritz!Box workaround sdp reply without header
         {
@@ -296,7 +366,7 @@ int satipc_reply(sockets *s) {
 int satipc_close(sockets *s) {
     LOG("satip_close called for adapter %d, socket_id %d, handle %d "
         "timeout %d",
-        s->sid, s->id, s->sock, s->timeout_ms);
+        s->sid, s->id, s->sock, s->timeout_ms.load());
     close_adapter(s->sid);
     return 0;
 }
@@ -323,9 +393,12 @@ void satipc_close_rtsp_socket(adapter *ad, satipc *sip) {
 
 int satipc_open_rtsp_socket(adapter *ad, satipc *sip, bool is_init) {
     sip->last_connect = getTick();
-    int s = tcp_connect_src(sip->sip, sip->sport, NULL, 1,
-                            sip->source_ip[0] ? sip->source_ip
-                                              : NULL); // blocking socket
+    if (sip->source_ip[0] && bind_dev_ip())
+        LOG("per-server source %s overrides --bind-dev source %s",
+            sip->source_ip, bind_dev_ip());
+    int s = tcp_connect_src(
+        sip->sip, sip->sport, NULL, 1,
+        sip->source_ip[0] ? sip->source_ip : bind_dev_ip()); // blocking socket
     if (s < 0)
         LOG_AND_RETURN(s, "could not connect to %s:%d, error %s", sip->sip,
                        sip->sport, strerror(errno));
@@ -346,7 +419,6 @@ int satipc_open_rtsp_socket(adapter *ad, satipc *sip, bool is_init) {
     }
     sockets_timeout(ad->fe_sock,
                     25000); // 25s
-    // just during the reopening of the RTSP socket
     // Skip adapter_set_dvr during init_hw since it will be called by init_hw
     // itself
     if (ad->dvr >= 0 && !is_init) {
@@ -374,7 +446,15 @@ int satipc_close_rtsp(sockets *s) {
             // Don't close SRT socket, keep it for reuse
         }
 #endif
+        // A tune is waiting for the restart: open the next connection here,
+        // under the lock like satipc_tune() did, so it cannot overlap one
+        std::lock_guard<SMutex> lock(ad->mutex);
         satipc_close_rtsp_socket(ad, sip);
+        bool reopen = sip->restart_pending && ad->enabled;
+        sip->restart_pending = false;
+        // stays flagged for the retry of satipc_timeout() if it fails
+        if (reopen)
+            satipc_open_rtsp_socket(ad, sip, false);
     } else
         close_adapter_for_socket(s);
     return 0;
@@ -385,7 +465,7 @@ static int satipc_open_srt(adapter *ad, satipc *sip);
 #endif
 
 int satipc_send_options(adapter *ad) {
-    http_request(ad, NULL, (char *)"OPTIONS", 0);
+    http_request(ad, NULL, (char *)"OPTIONS");
     return 0;
 }
 
@@ -393,51 +473,124 @@ int satipc_timeout(sockets *s) {
     adapter *ad;
     satipc *sip;
     get_ad_and_sipr(s->sid, 1);
-    std::lock_guard<SMutex> lock(ad->mutex);
-
-    if (sip->rtsp_socket_closed) {
-        satipc_open_rtsp_socket(ad, sip,
-                                false); // is_init=false for reconnection
-        return 0;
-    }
-
+    // Decide under ad->mutex, act below without it: holding adapter
+    // across socket calls ABBA-deadlocks vs sockets_del->close_adapter.
+    bool reopen_rtsp = false;
+    bool restart_srt = false;
+    bool restart_conn = false;
+    bool busy = false;
+    int sock_to_del = -1;
+    {
+        std::lock_guard<SMutex> lock(ad->mutex);
+        if (sip->restart_pending && getTick() - sip->restart_time > 5000) {
+            // the poller never closed the old socket, start over
+            LOG("satipc %d: the RTSP socket was not closed for 5 s, "
+                "reconnecting",
+                sip->id);
+            sip->restart_pending = false;
+            satipc_close_rtsp_socket(ad, sip);
+        }
+        if (sip->rtsp_socket_closed) {
+            // Claim the reopen so a concurrent timeout opens only once.
+            sip->rtsp_socket_closed = false;
+            reopen_rtsp = true;
+        }
 #ifndef DISABLE_SRT
-    // Check and restart SRT connection if it is broken
-    if (sip->transport_type == SIP_TRANSPORT_SRT) {
-        bool srt_connection_broken = (sip->srt_sock == SRT_INVALID_SOCK) ||
-                                     !srt_socket_is_connected(sip->srt_sock);
-
-        if (srt_connection_broken) {
-            LOG("SRT connection lost for adapter %d. Restarting SRT.", ad->id);
-            return satipc_open_srt(ad, sip);
+        // srt_socket_is_connected is a lock-free SRT state query. The
+        // claim serializes restarts across concurrent timeouts.
+        else if (sip->transport_type == SIP_TRANSPORT_SRT &&
+                 !sip->srt_restart_claimed &&
+                 (sip->srt_sock == SRT_INVALID_SOCK ||
+                  !srt_socket_is_connected(sip->srt_sock))) {
+            sip->srt_restart_claimed = true;
+            restart_srt = true;
+        }
+#endif
+        if (!reopen_rtsp && !restart_srt) {
+            // restart the connection we did not receive a response for
+            // more than 10 seconds from the server
+            if (sip->expect_reply &&
+                (getTick() - sip->last_response_sent > sip->timeout_ms)) {
+                LOG("satipc %d: no response was received from the server "
+                    "for more than %jd ms, closing connection",
+                    sip->id, getTick() - sip->last_response_sent);
+                sip->restart_needed = true;
+                sock_to_del = ad->sock;
+                sip->state = SATIP_STATE_DISCONNECTED;
+                restart_conn = true;
+            }
+            if (sip->want_tune || sip->lap || sip->ldp) {
+                LOG("satipc %d no timeout will be performed as we have "
+                    "operations in queue tune %d lap %d ldp %d",
+                    sip->id, sip->want_tune, sip->lap, sip->ldp);
+                busy = true;
+            }
         }
     }
-#endif // DISABLE_SRT
 
-    // restart the connection we did not receive a response for more than 10
-    // seconds from the server
-    if (sip->expect_reply &&
-        (getTick() - sip->last_response_sent > sip->timeout_ms)) {
-        LOG("satipc %d: no response was received from the server for more "
-            "than "
-            "%jd ms, "
-            "closing connection",
-            sip->id, getTick() - sip->last_response_sent);
-        sip->restart_needed = true;
-        sockets_del(ad->sock);
-        sip->state = SATIP_STATE_DISCONNECTED;
-    }
-
-    if (sip->want_tune || sip->lap || sip->ldp) {
-        LOG("satipc %d no timeout will be performed as we have operations "
-            "in queue tune %d lap %d ldp %d",
-            sip->id, sip->want_tune, sip->lap, sip->ldp);
+    if (reopen_rtsp) {
+        // is_init=false for reconnection
+        if (satipc_open_rtsp_socket(ad, sip, false) < 0) {
+            std::lock_guard<SMutex> lock(ad->mutex);
+            sip->rtsp_socket_closed = true; // retry on the next timeout
+            return 0;
+        }
+        // The adapter may have closed while unlocked: drop what was
+        // just installed instead of resurrecting it outside close.
+        bool closed;
+        int installed, fe, dvr;
+        {
+            std::lock_guard<SMutex> lock(ad->mutex);
+            closed = !ad->enabled;
+            installed = ad->fe_sock;
+            fe = ad->fe;
+            dvr = ad->dvr;
+        }
+        if (closed)
+            satipc_drop_rtsp_socket(ad, sip, installed, fe, dvr);
         return 0;
     }
+#ifndef DISABLE_SRT
+    // Check and restart SRT connection if it is broken
+    if (restart_srt) {
+        LOG("SRT connection lost for adapter %d. Restarting SRT.", ad->id);
+        // Return 0: a nonzero timeout return deletes the RTSP socket.
+        int srv = satipc_open_srt(ad, sip);
+        // The adapter may have closed while unlocked: release what the
+        // open published instead of stranding it on a dead adapter.
+        bool closed = false;
+        SRTSOCKET fresh = SRT_INVALID_SOCK;
+        {
+            std::lock_guard<SMutex> lock(ad->mutex);
+            if (srv == 0) {
+                closed = !ad->enabled;
+                fresh = sip->srt_sock;
+            }
+        }
+        if (closed)
+            satipc_abort_srt(ad, sip, fresh);
+        {
+            std::lock_guard<SMutex> lock(ad->mutex);
+            sip->srt_restart_claimed = false;
+        }
+        return 0;
+    }
+#endif // DISABLE_SRT
+    if (restart_conn) {
+        // Re-check under the lock: a reopen may have replaced ad->sock
+        // after the snapshot, and the old id may since be reused.
+        std::unique_lock<SMutex> lock(ad->mutex);
+        bool same = (ad->sock == sock_to_del);
+        lock.unlock();
+        if (same)
+            sockets_del(sock_to_del);
+    }
+    if (busy)
+        return 0;
     LOG("satipc: Sent keep-alive to the satip server %s:%d, adapter %d, "
         "socket_id %d, handle %d, timeout %d",
         ad ? sip->sip : NULL, ad ? sip->sport : 0, s->sid, s->id, s->sock,
-        s->timeout_ms);
+        s->timeout_ms.load());
 
     satipc_send_options(ad);
 
@@ -445,15 +598,15 @@ int satipc_timeout(sockets *s) {
     return 0;
 }
 
-void set_adapter_signal(adapter *ad, char *b, int rlen) {
+void set_adapter_signal(adapter *ad, char *b) {
     int strength, status, quality;
     char *tun, *signal = NULL;
 
     tun = strstr(b, "tuner=");
     if (tun)
         signal = strchr(tun, ',');
-    if (signal) {
-        sscanf(signal + 1, "%d,%d,%d", &strength, &status, &quality);
+    if (signal &&
+        sscanf(signal + 1, "%d,%d,%d", &strength, &status, &quality) == 3) {
         // Workaround for faulty servers (level=0)
         // Ex. XORO:
         // "SES1....ver=1.0;src=1;tuner=1,0,1,15,10744,h,dvbs,qpsk,off,0.35,22000,56;pids=0,100,200,400,500,600,17,16"
@@ -466,7 +619,7 @@ void set_adapter_signal(adapter *ad, char *b, int rlen) {
             quality = 7;
 
         // Ignore server signal strength if multipliers are set to 0
-        if (!ad->strength_multiplier && !ad->snr_multiplier) {
+        if (ad->strength_multiplier == 0 && ad->snr_multiplier == 0) {
             LOG("satipc: Ignoring server signal status since both "
                 "strength_multiplier and snr_multiplier are 0");
             strength = SATIP_MAX_STRENGTH;
@@ -480,9 +633,9 @@ void set_adapter_signal(adapter *ad, char *b, int rlen) {
                 "stength=%d status=%d quality=%d",
                 ad->id, strength, status, quality);
 
-        ad->strength = strength;
+        ad->strength = static_cast<uint16_t>(strength);
         ad->status = status ? FE_HAS_LOCK : 0;
-        ad->snr = quality;
+        ad->snr = static_cast<uint16_t>(quality);
     }
 }
 
@@ -492,6 +645,7 @@ int satipc_rtcp_reply(sockets *s) {
     adapter *ad;
     satipc *sip;
     get_ad_and_sipr(s->sid, 0);
+    std::lock_guard<SMutex> lock(ad->mutex);
     int rp;
     int sm;
 
@@ -499,14 +653,15 @@ int satipc_rtcp_reply(sockets *s) {
     sip->rtsp_socket_closed = false;
     //	LOG("satip_rtcp_reply called");
     if (b[0] == 0x80 && b[1] == 0xC8) {
-        copy32r(rp, b, 20);
+        uint32_t sr_packets;
+        copy32r(sr_packets, b, 20);
 
         if (sip->transport_type == SIP_TRANSPORT_UDP &&
             ((++sip->repno % 100) == 0)) // every 20s
             LOG("satipc: rtp report, adapter %d: rtcp missing packets %d, "
                 "rtp "
                 "missing %d, rtp ooo %d, pid unknown %d",
-                ad->id, rp - sip->rcvp, sip->rtp_miss, sip->rtp_ooo,
+                ad->id, sr_packets - sip->rcvp, sip->rtp_miss, sip->rtp_ooo,
                 ad->pid_err);
     }
 
@@ -526,15 +681,15 @@ int satipc_rtcp_reply(sockets *s) {
     }
 
     if (rp && rlen > sm + rp)
-        set_adapter_signal(ad, (char *)b + sm, rp);
+        set_adapter_signal(ad, (char *)b + sm);
     else
-        set_adapter_signal(ad, (char *)b, rlen);
+        set_adapter_signal(ad, (char *)b);
 
     return 0;
 }
 
 #ifndef DISABLE_SRT
-int satipc_srt_read(int socket, void *buf, int len, sockets *ss, int *rb) {
+int satipc_srt_read(int, void *buf, int len, sockets *ss, int *rb) {
     adapter *ad;
     satipc *sip;
     get_ad_and_sipr(ss->sid, 0);
@@ -596,7 +751,7 @@ static int satipc_open_srt(adapter *ad, satipc *sip) {
             ad->id);
         // If there\'s a socket tracking this handle, replace it with
         // SOCK_TIMEOUT
-        if (ad->fe_sock >= 0) {
+        if (ad->sock >= 0) {
             sockets_set_handle(ad->sock, SOCK_TIMEOUT);
         }
         sip->udp_sock = -1;
@@ -605,7 +760,7 @@ static int satipc_open_srt(adapter *ad, satipc *sip) {
 
     // Create UDP socket with ephemeral port (port 0 lets OS assign available
     // port)
-    int udp_sock = udp_bind(NULL, 0, opts.use_ipv4_only);
+    int udp_sock = udp_bind(bind_dev_ip(), 0, opts.use_ipv4_only);
     if (udp_sock < 0)
         LOG_AND_RETURN(2, "SRT UDP bind failed on ephemeral port");
 
@@ -622,12 +777,13 @@ static int satipc_open_srt(adapter *ad, satipc *sip) {
     // Blocking mode for sync connect
     sip->srt_streamid = std::to_string(get_random_uint32());
     srt_setsockflag(sip->srt_sock, SRTO_STREAMID, sip->srt_streamid.c_str(),
-                    sip->srt_streamid.size());
+                    static_cast<int>(sip->srt_streamid.size()));
 
     if (srt_bind_acquire(sip->srt_sock, udp_sock) == SRT_ERROR) {
         LOG("srt_bind_acquire failed: %s", srt_getlasterror_str());
         srt_close(sip->srt_sock);
         sip->srt_sock = SRT_INVALID_SOCK;
+        sip->srt_streamid.clear();
         close(udp_sock);
         return 2;
     }
@@ -650,6 +806,13 @@ static int satipc_open_srt(adapter *ad, satipc *sip) {
             srt_getlasterror_str());
         srt_close(sip->srt_sock);
         sip->srt_sock = SRT_INVALID_SOCK;
+        sip->srt_streamid.clear();
+        // srt_close also closes the acquired UDP socket: drop tracking.
+        if (ad->sock >= 0) {
+            sockets_set_handle(ad->sock, SOCK_TIMEOUT);
+        }
+        sip->udp_sock = -1;
+        ad->dvr = -1;
         return 2;
     }
 
@@ -669,14 +832,16 @@ int satipc_setup_rtp_udp_sockets(adapter *ad, satipc *sip) {
         return 0;
 
     sip->listen_udp = opts.start_rtp + 1000 + ad->id * 2;
-    ad->dvr = udp_bind(NULL, sip->listen_udp, opts.use_ipv4_only);
+    ad->dvr = udp_bind(bind_dev_ip(), sip->listen_udp, opts.use_ipv4_only);
     if (ad->dvr < 0)
         LOG_AND_RETURN(-1, "Could not listen on port %d: err %d: %s",
                        sip->listen_udp, errno, strerror(errno));
 
-    sip->rtcp = udp_bind(NULL, sip->listen_udp + 1, opts.use_ipv4_only);
+    sip->rtcp =
+        udp_bind(bind_dev_ip(), sip->listen_udp + 1, opts.use_ipv4_only);
     if (sip->rtcp < 0) {
         close(ad->dvr);
+        ad->dvr = -1;
         LOG_AND_RETURN(-1, "Could not listen on port %d: err %d: %s",
                        sip->listen_udp + 1, errno, strerror(errno));
     }
@@ -686,14 +851,57 @@ int satipc_setup_rtp_udp_sockets(adapter *ad, satipc *sip) {
                                  (socket_action)satipc_rtcp_reply,
                                  (socket_action)satipc_close, NULL);
     if (sip->rtcp_sock < 0) {
+        LOG("Could not add RTCP socket %d", sip->rtcp);
         close(ad->dvr);
+        ad->dvr = -1;
         close(sip->rtcp);
-        LOG_AND_RETURN(-1, "Could not add RTCP socket %d", sip->rtcp);
+        sip->rtcp = -1;
+        return -1;
     }
     if (opts.satipc_buffer > 0)
         set_socket_receive_buffer(ad->dvr, opts.satipc_buffer);
     return 0;
 }
+
+// Drop an RTSP socket installed by a failed or raced open: only the
+// expected entry and fds are released, then the closed flag returns.
+void satipc_drop_rtsp_socket(adapter *ad, satipc *sip, int id, int fe,
+                             int dvr) {
+    if (id >= 0) {
+        // No teardown: drop the close callback and just untrack/close
+        // instead of re-entering close_adapter while opening.
+        sockets_setclose(id, NULL);
+        sockets_del(id); // also closes ad->fe (close_unix_socket)
+    }
+    std::lock_guard<SMutex> lock(ad->mutex);
+    if (ad->fe_sock != id || ad->fe != fe)
+        return; // replaced meanwhile, the new owner handles it
+    if (id < 0 && fe >= 0)
+        close(fe); // untracked: sockets_add failed, raw fd remains
+    if (sip->transport_type == SIP_TRANSPORT_TCP && ad->dvr == dvr && dvr >= 0)
+        close(dvr); // TCP dvr was never tracked, close released it nowhere
+    ad->fe_sock = -1;
+    ad->fe = -1;
+    if (sip->transport_type == SIP_TRANSPORT_TCP)
+        ad->dvr = -1;
+    sip->rtsp_socket_closed = true;
+}
+
+#ifndef DISABLE_SRT
+// Release SRT state published while its adapter was closing; only the
+// expected socket is touched, so a concurrent reopen is never harmed.
+void satipc_abort_srt(adapter *ad, satipc *sip, SRTSOCKET fresh) {
+    if (sip->srt_sock != fresh || fresh == SRT_INVALID_SOCK)
+        return;
+    srt_close(sip->srt_sock);
+    sip->srt_sock = SRT_INVALID_SOCK;
+    sip->srt_streamid.clear();
+    if (ad->sock >= 0)
+        sockets_set_handle(ad->sock, SOCK_TIMEOUT);
+    sip->udp_sock = -1;
+    ad->dvr = -1;
+}
+#endif
 
 int satipc_open_device(adapter *ad) {
     satipc *sip = satip[ad->id];
@@ -716,15 +924,16 @@ int satipc_open_device(adapter *ad) {
 #ifndef DISABLE_SRT
     if (sip->transport_type == SIP_TRANSPORT_SRT) {
         int rv = satipc_open_srt(ad, sip);
-        if (rv)
+        if (rv) {
+            satipc_drop_rtsp_socket(ad, sip, ad->fe_sock, ad->fe, ad->dvr);
             return rv;
+        }
     }
 #endif
     if (sip->transport_type == SIP_TRANSPORT_UDP) {
         int rv = satipc_setup_rtp_udp_sockets(ad, sip);
         if (rv) {
-            satipc_open_rtsp_socket(ad, sip,
-                                    false); // is_init=false for error recovery
+            satipc_drop_rtsp_socket(ad, sip, ad->fe_sock, ad->fe, ad->dvr);
             return rv;
         }
     }
@@ -762,14 +971,22 @@ int satip_close_device(adapter *ad) {
         return 0;
 
     LOG("satip device %s:%d is closing", sip->sip, sip->sport);
+    sip->restart_pending = false;
     if (sip->state == SATIP_STATE_PLAY) {
         sip->state = SATIP_STATE_TEARDOWN;
         satipc_request(ad);
     }
-    if (ad->fe_sock > 0)
-        sockets_del(ad->fe_sock);
-    if (sip->rtcp_sock > 0)
-        sockets_del(sip->rtcp_sock);
+    // close_adapter() holds the adapter lock: let the poller delete the
+    // sockets, detached so their close callbacks leave the adapter alone
+    if (ad->fe_sock > 0) {
+        set_sockets_sid(ad->fe_sock, -1);
+        sockets_force_close(ad->fe_sock);
+        ad->fe = -1; // the RTSP socket owns it, do not close it twice
+    }
+    if (sip->rtcp_sock > 0) {
+        set_sockets_sid(sip->rtcp_sock, -1);
+        sockets_force_close(sip->rtcp_sock);
+    }
     ad->fe_sock = -1;
     sip->rtcp_sock = -1;
     sip->enabled = 0;
@@ -797,9 +1014,11 @@ int satip_standby_device(adapter *ad) {
     sip->lap = sip->ldp = 0;
     if (sip->restart_when_tune) {
         LOG("All stream closed, restarting satip adapter %d", sip->id);
-        // Force close the previous RTSP socket
+        // Force close the previous RTSP socket. The adapter lock is held
+        // here: the poller closes it, deleting would lock the socket after it.
         sip->restart_needed = true;
-        sockets_del(ad->sock);
+        sip->restart_pending = false; // no tune is waiting for it
+        sockets_force_close(ad->sock);
         sip->state = SATIP_STATE_DISCONNECTED;
     }
     return 0;
@@ -813,10 +1032,10 @@ int satipc_read(int socket, void *buf, int len, sockets *ss, int *rb) {
     int force_ok = 0;
     int check_holes = 0;
     void *holes[MAX_RTP_MSG];
-    struct mmsghdr messages[MAX_RTP_MSG] = {0};
-    struct iovec iovs[(MAX_RTP_MSG * 2) + 1] = {
-        0}; // RTP Header + Payload (up to MAX_UDP_PACKET_SIZE bytes) for each
-            // UDP datagram
+    struct mmsghdr messages[MAX_RTP_MSG] = {};
+    // RTP Header + Payload (up to MAX_UDP_PACKET_SIZE bytes) for each UDP
+    // datagram
+    struct iovec iovs[(MAX_RTP_MSG * 2) + 1] = {};
     uint16_t seq;
     adapter *ad;
     satipc *sip;
@@ -859,7 +1078,8 @@ int satipc_read(int socket, void *buf, int len, sockets *ss, int *rb) {
         return 0;
     }
 
-    rr = recvmmsg(socket, messages, num_msg, MSG_DONTWAIT, NULL);
+    rr = recvmmsg(socket, messages, static_cast<unsigned int>(num_msg),
+                  MSG_DONTWAIT, NULL);
     if (rr <= 0) {
         DEBUGM("satipc_read: read error or zero datagrams")
         return 0;
@@ -898,7 +1118,7 @@ int satipc_read(int socket, void *buf, int len, sockets *ss, int *rb) {
                 sip->rtp_ooo++;
             sip->rtp_seq = (seq + 1) & 0xFFFF;
 
-            dlen = msg->msg_len - 12;
+            dlen = static_cast<int>(msg->msg_len - 12);
 
             // Free incomplete or erroneous reads
             if (dlen < 0 || dlen > MAX_UDP_PACKET_SIZE)
@@ -927,13 +1147,13 @@ int satipc_read(int socket, void *buf, int len, sockets *ss, int *rb) {
 
         // Clear empty unused buffer space (after all it will be removed)
         if (dlen < (int)iov[1].iov_len) {
-            int ss = (188 * (dlen / 188));
-            // memset(iov[1].iov_base + ss, 0xFF, iov[1].iov_len - ss);  //
-            // Not necessary
-            holes[i] = (char *)iov[1].iov_base + ss;
+            int aligned_len = (188 * (dlen / 188));
+            // memset(iov[1].iov_base + aligned_len, 0xFF,
+            //        iov[1].iov_len - aligned_len);  // Not necessary
+            holes[i] = (char *)iov[1].iov_base + aligned_len;
             check_holes = 1;
         }
-        *rb += iov[1].iov_len;
+        *rb += static_cast<int>(iov[1].iov_len);
         bf1 += 20;
     }
 
@@ -945,8 +1165,9 @@ int satipc_read(int socket, void *buf, int len, sockets *ss, int *rb) {
                 continue;
 
             struct iovec *iov = &iovs[i * 2];
-            int hole_size = iov[1].iov_len -
-                            ((uint8_t *)holes[i] - (uint8_t *)iov[1].iov_base);
+            // end of the iovec slice
+            uint8_t *ib = (uint8_t *)iov[1].iov_base + iov[1].iov_len;
+            int hole_size = static_cast<int>(ib - (uint8_t *)holes[i]);
 
             if (i + 1 < rr) { // move data only if not in the last multibuffer
                               // slice (in this case only adjust the end)
@@ -955,9 +1176,8 @@ int satipc_read(int socket, void *buf, int len, sockets *ss, int *rb) {
                 uint8_t *eb = (uint8_t *)iovs[1].iov_base +
                               *rb; // current end of the read buffer
                 uint8_t *sb = (uint8_t *)holes[i]; // end of the valid read data
-                uint8_t *ib =
-                    (uint8_t *)holes[i] + hole_size; // end of the iovec slice
-                memmove(sb, ib, eb - ib); // skip just the hole of the chunk
+                // skip just the hole of the chunk
+                memmove(sb, ib, static_cast<size_t>(eb - ib));
             }
             *rb -= hole_size;
         }
@@ -981,7 +1201,7 @@ int process_rtsp_tcp(sockets *ss, unsigned char *rtsp, int rtsp_len, void *buf,
     if (rtsp[1] == 1) {
         tmp_char = rtsp[rtsp_len + 4];
         rtsp[rtsp_len + 4] = 0;
-        set_adapter_signal(ad, (char *)rtsp + 4, rtsp_len);
+        set_adapter_signal(ad, (char *)rtsp + 4);
         rtsp[rtsp_len + 4] = tmp_char;
         return 0;
     } else if (rtsp[1] == 0) {
@@ -990,7 +1210,7 @@ int process_rtsp_tcp(sockets *ss, unsigned char *rtsp, int rtsp_len, void *buf,
             nl = len;
 
         if (nl > 0)
-            memcpy(buf, rtsp + 16, nl);
+            memcpy(buf, rtsp + 16, static_cast<size_t>(nl));
     } else
         LOG("Not processing packet as the type is %02X (not 0 or 1)", rtsp[1]);
 
@@ -1013,11 +1233,11 @@ int satipc_tcp_read(int socket, void *buf, int len, sockets *ss, int *rb) {
            sip->tcp_pos, sip->tcp_len, sip->tcp_size, len);
     if (!sip->tcp_data) {
         sip->tcp_size = TCP_DATA_SIZE;
-        sip->tcp_data = (uint8_t *)malloc(sip->tcp_size + 3);
+        sip->tcp_data = (uint8_t *)malloc(TCP_DATA_SIZE + 3);
         if (!sip->tcp_data)
             LOG_AND_RETURN(-1, "Cannot alloc memory for tcp_data with size %d",
                            sip->tcp_size);
-        memset(sip->tcp_data, 0, sip->tcp_size + 2);
+        memset(sip->tcp_data, 0, TCP_DATA_SIZE + 2);
     }
 
     //	if (sip->tcp_len == sip->tcp_size && sip->tcp_pos == 0)
@@ -1027,7 +1247,8 @@ int satipc_tcp_read(int socket, void *buf, int len, sockets *ss, int *rb) {
     //	}
     if (sip->tcp_len == sip->tcp_size && sip->tcp_pos) {
         int nl = sip->tcp_len - sip->tcp_pos;
-        memmove(sip->tcp_data, sip->tcp_data + sip->tcp_pos, nl);
+        memmove(sip->tcp_data, sip->tcp_data + sip->tcp_pos,
+                static_cast<size_t>(nl));
         DEBUGM("Moved from the position %d, length %d", sip->tcp_pos, nl);
         sip->tcp_pos = 0;
         sip->tcp_len = nl;
@@ -1036,7 +1257,8 @@ int satipc_tcp_read(int socket, void *buf, int len, sockets *ss, int *rb) {
     int expected_len = sip->tcp_size - sip->tcp_len;
     if (expected_len > 0) {
         int err;
-        tmp_len = read(socket, sip->tcp_data + sip->tcp_len, expected_len);
+        tmp_len = static_cast<int>(read(socket, sip->tcp_data + sip->tcp_len,
+                                        static_cast<size_t>(expected_len)));
         err = errno;
 
         DEBUGM("read %d (from %d) from rtsp socket %d (id %d) [%02X %02X, "
@@ -1137,7 +1359,7 @@ int satipc_tcp_read(int socket, void *buf, int len, sockets *ss, int *rb) {
                 while (*cl == 0x20)
                     cl++;
 
-                icl = map_intd((char *)cl, NULL, 0);
+                icl = parse_int((char *)cl);
                 nlnl += icl;
             }
             if (!nlnl) {
@@ -1151,8 +1373,10 @@ int satipc_tcp_read(int socket, void *buf, int len, sockets *ss, int *rb) {
                      sip->tcp_pos);
                 break;
             }
-            sockets tmp_sock;
-            bytes = nlnl - rtsp;
+            // Value-init: ~sockets frees buf/fifo/prio_data, so unset
+            // members must start null, not as stack garbage (#1557).
+            sockets tmp_sock{};
+            bytes = static_cast<int>(nlnl - rtsp);
             sip->tcp_pos += bytes + 4;
             tmp_sock.buf = rtsp;
             tmp_sock.rlen = bytes;
@@ -1218,7 +1442,7 @@ int satipc_set_pid(adapter *ad, int pid) {
     sip = get_satip(ad->id);
     int aid = ad->id;
     LOG("satipc: set_pid for adapter %d, pid %d, err %d (lap=%d)", aid, pid,
-        sip ? ad->err : -2, sip->lap);
+        sip ? ad->err : -2, sip ? sip->lap : -1);
     if (!sip || ad->err) // error reported, return error
         return 0;
     for (i = 0; i < sip->ldp; i++) {
@@ -1226,14 +1450,18 @@ int satipc_set_pid(adapter *ad, int pid) {
             if (i + 1 == sip->ldp)
                 sip->ldp--;
             else
-                sip->dpid[i] = sip->dpid[sip->ldp--];
+                sip->dpid[i] = sip->dpid[--sip->ldp];
             LOGM("satipc: set_pid for pid %d already in the delete list! "
                  "(ldp=%d)",
                  pid, sip->ldp);
             return aid + 100;
         }
     }
-    sip->apid[sip->lap] = pid;
+    if (sip->lap >= MAX_PIDS) { // send the whole list instead
+        sip->force_pids = true;
+        return aid + 100;
+    }
+    sip->apid[sip->lap] = static_cast<uint16_t>(pid);
     sip->lap++;
     return aid + 100;
 }
@@ -1243,7 +1471,7 @@ int satipc_del_filters(adapter *ad, int fd, int pid) {
     satipc *sip = get_satip(ad->id);
     fd -= 100;
     LOG("satipc: del_pid for aid %d, pid %d, err %d (ldp=%d)", fd, pid,
-        sip ? ad->err : -2, sip->ldp);
+        sip ? ad->err : -2, sip ? sip->ldp : -1);
     if (!sip || ad->err) // error reported, return error
         return 0;
     for (i = 0; i < sip->lap; i++) {
@@ -1251,53 +1479,86 @@ int satipc_del_filters(adapter *ad, int fd, int pid) {
             if (i + 1 == sip->lap)
                 sip->lap--;
             else
-                sip->apid[i] = sip->apid[sip->lap--];
+                sip->apid[i] = sip->apid[--sip->lap];
             LOGM("satipc: del_pid for pid %d already in the add list! "
                  "(lap=%d)",
                  pid, sip->lap);
             return 0;
         }
     }
-    sip->dpid[sip->ldp] = pid;
+    if (sip->ldp >= MAX_PIDS) { // send the whole list instead
+        sip->force_pids = true;
+        return 0;
+    }
+    sip->dpid[sip->ldp] = static_cast<uint16_t>(pid);
     sip->ldp++;
     return 0;
 }
 
+#define FILL(req, val)                                                         \
+    do {                                                                       \
+        auto fill_ = (val);                                                    \
+        if (fill_.has_value())                                                 \
+            strlcatf(url, url_len, len, req, *fill_);                          \
+    } while (0)
+
+// String sibling: reverse_lookup yields "" for AUTO/missing entries, and an
+// empty value must be omitted like the old default checks did.
+#define FILL_STR(req, val)                                                     \
+    do {                                                                       \
+        auto fill_ = (val);                                                    \
+        if (fill_.has_value() && (*fill_)[0])                                  \
+            strlcatf(url, url_len, len, req, *fill_);                          \
+    } while (0)
+
 void get_s2_url(adapter *ad, char *url, int url_len) {
-#define FILL(req, val, def, met)                                               \
-    if ((val != def) && (val != -1))                                           \
-        strlcatf(url, url_len, len, req, met);
-    int len = 0, plts, ro;
+    int len = 0;
     transponder *tp = &ad->tp;
     satipc *sip = get_satip(ad->id);
     if (!sip)
         return;
     url[0] = 0;
-    plts = tp->plts;
-    ro = tp->ro;
-    //	if (plts == PILOT_AUTO)
-    //		plts = PILOT_OFF;
-    //	if (ro == ROLLOFF_AUTO)
-    //		ro = ROLLOFF_35;
-    FILL("src=%d", tp->diseqc, 0, tp->diseqc);
-    if (sip->satip_fe > 0)
-        FILL("&fe=%d", sip->satip_fe, 0, sip->satip_fe);
-    FILL("&freq=%d", tp->freq, 0, tp->freq / 1000);
-    FILL("&msys=%s", tp->sys, 0, get_delsys(tp->sys));
-    FILL("&mtype=%s", tp->mtype, QAM_AUTO, get_modulation(tp->mtype));
-    FILL("&pol=%s", tp->pol, -1, get_pol(tp->pol));
-    FILL("&sr=%d", tp->sr, -1, tp->sr / 1000);
-    FILL("&fec=%s", tp->fec, FEC_AUTO, get_fec(tp->fec));
-    FILL("&ro=%s", ro, ROLLOFF_AUTO, get_rolloff(ro));
-    FILL("&plts=%s", plts, PILOT_AUTO, get_pilot(plts));
-    if (tp->plp_isi >= 0)
-        FILL("&isi=%d", tp->plp_isi, 0, tp->plp_isi);
-    if (tp->pls_mode >= 0)
-        FILL("&plsm=%s", tp->pls_mode, -1, get_pls_mode(tp->pls_mode));
-    if (tp->pls_code >= 0)
-        FILL("&plsc=%d", tp->pls_code, -1, tp->pls_code);
+    std::optional<int> satip_fe =
+        (sip->satip_fe > 0) ? std::make_optional(sip->satip_fe) : std::nullopt;
+
+    FILL("src=%d", tp->diseqc);
+    FILL("&fe=%d", satip_fe);
+    FILL("&freq=%d",
+         tp->freq ? std::make_optional(*tp->freq / 1000) : std::nullopt);
+    FILL_STR("&msys=%s",
+             tp->sys ? std::make_optional(
+                           fe_delsys_map.reverse_lookup(*tp->sys).data())
+                     : std::nullopt);
+    FILL_STR("&mtype=%s",
+             tp->mtype
+                 ? std::make_optional(
+                       fe_modulation_map.reverse_lookup(*tp->mtype).data())
+                 : std::nullopt);
+    FILL_STR(
+        "&pol=%s",
+        tp->pol ? std::make_optional(fe_pol_map.reverse_lookup(*tp->pol).data())
+                : std::nullopt);
+    FILL("&sr=%d", tp->sr ? std::make_optional(*tp->sr / 1000) : std::nullopt);
+    FILL_STR(
+        "&fec=%s",
+        tp->fec ? std::make_optional(fe_fec_map.reverse_lookup(*tp->fec).data())
+                : std::nullopt);
+    FILL_STR("&ro=%s", tp->ro
+                           ? std::make_optional(
+                                 fe_rolloff_map.reverse_lookup(*tp->ro).data())
+                           : std::nullopt);
+    FILL_STR("&plts=%s",
+             tp->plts ? std::make_optional(
+                            fe_pilot_map.reverse_lookup(*tp->plts).data())
+                      : std::nullopt);
+    FILL("&isi=%d", tp->plp_isi);
+    FILL_STR("&plsm=%s",
+             tp->pls_mode
+                 ? std::make_optional(
+                       fe_pls_mode_map.reverse_lookup(*tp->pls_mode).data())
+                 : std::nullopt);
+    FILL("&plsc=%d", tp->pls_code);
     url[len] = 0;
-    return;
 }
 
 void get_c2_url(adapter *ad, char *url, int url_len) {
@@ -1307,22 +1568,40 @@ void get_c2_url(adapter *ad, char *url, int url_len) {
     if (!sip)
         return;
     url[0] = 0;
-    FILL("freq=%.1f", tp->freq, 0, tp->freq / 1000.0);
-    if (sip->satip_fe > 0)
-        FILL("&fe=%d", sip->satip_fe, 0, sip->satip_fe);
-    FILL("&sr=%d", tp->sr, -1, tp->sr / 1000);
-    FILL("&msys=%s", tp->sys, 0, get_delsys(tp->sys));
-    FILL("&mtype=%s", tp->mtype, QAM_AUTO, get_modulation(tp->mtype));
-    FILL("&gi=%s", tp->gi, GUARD_INTERVAL_AUTO, get_gi(tp->gi));
-    FILL("&fec=%s", tp->fec, FEC_AUTO, get_fec(tp->fec));
-    FILL("&tmode=%s", tp->tmode, TRANSMISSION_MODE_AUTO, get_tmode(tp->tmode));
-    FILL("&specinv=%d", tp->inversion, INVERSION_AUTO, tp->inversion);
-    FILL("&t2id=%d", tp->t2id, 0, tp->t2id);
-    FILL("&sm=%d", tp->sm, 0, tp->sm);
-    if (tp->plp_isi >= 0)
-        FILL("&plp=%d", tp->plp_isi, 0, tp->plp_isi);
+    std::optional<int> satip_fe =
+        (sip->satip_fe > 0) ? std::make_optional(sip->satip_fe) : std::nullopt;
+
+    FILL("freq=%.1f",
+         tp->freq ? std::make_optional(*tp->freq / 1000.0) : std::nullopt);
+    FILL("&fe=%d", satip_fe);
+    FILL("&sr=%d", tp->sr ? std::make_optional(*tp->sr / 1000) : std::nullopt);
+    FILL_STR("&msys=%s",
+             tp->sys ? std::make_optional(
+                           fe_delsys_map.reverse_lookup(*tp->sys).data())
+                     : std::nullopt);
+    FILL_STR("&mtype=%s",
+             tp->mtype
+                 ? std::make_optional(
+                       fe_modulation_map.reverse_lookup(*tp->mtype).data())
+                 : std::nullopt);
+    FILL_STR("&gi=%s", tp->gi ? std::make_optional(
+                                    fe_gi_map.reverse_lookup(*tp->gi).data())
+                              : std::nullopt);
+    FILL_STR(
+        "&fec=%s",
+        tp->fec ? std::make_optional(fe_fec_map.reverse_lookup(*tp->fec).data())
+                : std::nullopt);
+    FILL_STR("&tmode=%s",
+             tp->tmode ? std::make_optional(
+                             fe_tmode_map.reverse_lookup(*tp->tmode).data())
+                       : std::nullopt);
+    FILL("&specinv=%d", tp->inversion && *tp->inversion != INVERSION_AUTO
+                            ? tp->inversion
+                            : std::nullopt);
+    FILL("&t2id=%d", tp->t2id);
+    FILL("&sm=%d", tp->sm);
+    FILL("&plp=%d", tp->plp_isi);
     url[len] = 0;
-    return;
 }
 
 void get_t2_url(adapter *ad, char *url, int url_len) {
@@ -1332,32 +1611,50 @@ void get_t2_url(adapter *ad, char *url, int url_len) {
     if (!sip)
         return;
     url[0] = 0;
-    FILL("freq=%.1f", tp->freq, 0, tp->freq / 1000.0);
-    if (sip->satip_fe > 0)
-        FILL("&fe=%d", sip->satip_fe, 0, sip->satip_fe);
-    FILL("&bw=%d", tp->bw, BANDWIDTH_AUTO, tp->bw / 1000000);
-    FILL("&msys=%s", tp->sys, 0, get_delsys(tp->sys));
-    FILL("&mtype=%s", tp->mtype, -1, get_modulation(tp->mtype));
-    FILL("&gi=%s", tp->gi, GUARD_INTERVAL_AUTO, get_gi(tp->gi));
-    FILL("&tmode=%s", tp->tmode, TRANSMISSION_MODE_AUTO, get_tmode(tp->tmode));
-    FILL("&specinv=%d", tp->inversion, INVERSION_AUTO, tp->inversion);
-    FILL("&c2tft=%d", tp->c2tft, 0, tp->c2tft);
-    if (tp->ds >= 0)
-        FILL("&ds=%d", tp->ds, 0, tp->ds);
-    if (tp->plp_isi >= 0)
-        FILL("&plp=%d", tp->plp_isi, 0, tp->plp_isi);
+    std::optional<int> satip_fe =
+        (sip->satip_fe > 0) ? std::make_optional(sip->satip_fe) : std::nullopt;
+
+    FILL("freq=%.1f",
+         tp->freq ? std::make_optional(*tp->freq / 1000.0) : std::nullopt);
+    FILL("&fe=%d", satip_fe);
+    FILL("&bw=%d",
+         tp->bw ? std::make_optional(*tp->bw / 1000000) : std::nullopt);
+    FILL_STR("&msys=%s",
+             tp->sys ? std::make_optional(
+                           fe_delsys_map.reverse_lookup(*tp->sys).data())
+                     : std::nullopt);
+    FILL_STR("&mtype=%s",
+             tp->mtype
+                 ? std::make_optional(
+                       fe_modulation_map.reverse_lookup(*tp->mtype).data())
+                 : std::nullopt);
+    FILL_STR("&gi=%s", tp->gi ? std::make_optional(
+                                    fe_gi_map.reverse_lookup(*tp->gi).data())
+                              : std::nullopt);
+    FILL_STR("&tmode=%s",
+             tp->tmode ? std::make_optional(
+                             fe_tmode_map.reverse_lookup(*tp->tmode).data())
+                       : std::nullopt);
+    FILL("&specinv=%d", tp->inversion && *tp->inversion != INVERSION_AUTO
+                            ? tp->inversion
+                            : std::nullopt);
+    FILL("&c2tft=%d", tp->c2tft);
+    FILL("&ds=%d", tp->ds);
+    FILL("&plp=%d", tp->plp_isi);
     url[len] = 0;
-    return;
 }
 
-int http_request(adapter *ad, char *url, const char *method, int force) {
+#undef FILL
+
+int http_request(adapter *ad, char *url, const char *method) {
     char session[200];
     char buf[2048];
     char sid[40];
     const char *qm;
     int ptr = 0;
     int lb, remote_socket;
-    char format[] = "%s rtsp://%s:%d/%s%s%s RTSP/1.0\r\nCSeq: %d%s\r\n\r\n";
+    static constexpr char format[] =
+        "%s rtsp://%s:%d/%s%s%s RTSP/1.0\r\nCSeq: %d%s\r\n\r\n";
     satipc *sip = get_satip(ad->id);
     if (!sip)
         return 0;
@@ -1394,10 +1691,10 @@ int http_request(adapter *ad, char *url, const char *method, int force) {
     if (sip->session[0])
         strcatf(session, ptr, "\r\nSession: %s", sip->session);
 
-    ptr = strlen(session);
+    ptr = static_cast<int>(strlen(session));
 
     if (strcmp(method, "OPTIONS") == 0) {
-        strcatf(session, ptr, "\r\nUser-Agent: %s %s", app_name, version);
+        strcatf(session, ptr, "\r\nUser-Agent: %s %s", app_name, app_version);
         sip->last_cmd = RTSP_OPTIONS;
     }
 
@@ -1431,7 +1728,7 @@ int http_request(adapter *ad, char *url, const char *method, int force) {
     LOGM("%s", buf); // LOGM->LOG
 
     if (remote_socket >= 0) {
-        sockets_write(remote_socket, buf, lb);
+        sockets_write(remote_socket, buf, static_cast<size_t>(lb));
         sip->expect_reply = true;
         sip->last_response_sent = getTick();
     } else
@@ -1440,6 +1737,7 @@ int http_request(adapter *ad, char *url, const char *method, int force) {
 }
 
 void tune_url(adapter *ad, char *url, int url_len) {
+    url[0] = 0;
     switch (ad->sys[0]) {
     case SYS_DVBS2:
     case SYS_DVBS:
@@ -1465,7 +1763,7 @@ void tune_url(adapter *ad, char *url, int url_len) {
 int satipc_send_setup(adapter *ad, satipc *sip) {
     char url[1000];
     tune_url(ad, url, sizeof(url) - 1);
-    int len = strlen(url);
+    int len = static_cast<int>(strlen(url));
 
     // ignore all the packets until we handle 200 for the next PLAY
     sip->ignore_packets = true;
@@ -1475,7 +1773,7 @@ int satipc_send_setup(adapter *ad, satipc *sip) {
 
     sip->sent_transport = false;
     strcatf(url, len, "&pids=none");
-    http_request(ad, url, "SETUP", 0);
+    http_request(ad, url, "SETUP");
     return 0;
 }
 
@@ -1485,8 +1783,10 @@ void satipc_get_pids(adapter *ad, satipc *sip, char *url, int size,
     int len = 0;
 
     // Use pids= only when forced to use pids=
-    if (sip->force_pids)
+    if (sip->force_pids) {
         send_pids = 1;
+        sip->force_pids = false; // one shot: full list goes out once
+    }
 
     if (!sip->lap && !sip->ldp)
         send_pids = 1;
@@ -1520,6 +1820,8 @@ void satipc_get_pids(adapter *ad, satipc *sip, char *url, int size,
 
     if (sip->ldp) {
         int i;
+        if (len > 0) // an addpids= parameter was already written above
+            strlcatf(url, size, len, "&");
         strlcatf(url, size, len, "delpids=");
         for (i = 0; i < sip->ldp; i++)
             strlcatf(url, size, len, "%d,", sip->dpid[i]);
@@ -1545,19 +1847,20 @@ int satipc_send_play(adapter *ad) {
         tune_url(ad, url, sizeof(url) - 1);
         sip->ignore_packets = true;
 
-        len = strlen(url);
+        len = static_cast<int>(strlen(url));
         strcatf(url, len, "&");
         use_pids = 1;
     }
 
-    satipc_get_pids(ad, sip, url + len, sizeof(url) - len, use_pids);
+    satipc_get_pids(ad, sip, url + len, static_cast<int>(sizeof(url)) - len,
+                    use_pids);
     sip->want_tune = false;
-    http_request(ad, url, "PLAY", 0);
+    http_request(ad, url, "PLAY");
     return 0;
 }
 int satipc_send_teardown(adapter *ad, satipc *sip) {
     if (sip->stream_id != -1) {
-        http_request(ad, NULL, "TEARDOWN", 0);
+        http_request(ad, NULL, "TEARDOWN");
     } else
         LOG("Unable to send TEARDOWN for adapter %d (stream_id %d)", ad->id,
             sip->stream_id);
@@ -1574,7 +1877,7 @@ int satipc_send_describe(adapter *ad, satipc *sip) {
 
     sip->num_describe++;
     if (sip->num_describe < 4 && sip->num_describe >= 0)
-        http_request(ad, NULL, "DESCRIBE", 0);
+        http_request(ad, NULL, "DESCRIBE");
     else
         sip->num_describe = 0;
 
@@ -1594,14 +1897,14 @@ int satipc_request(adapter *ad) {
         "pids to delete %d, expect_reply %d, want_tune %d, "
         "last_cmd %d, "
         "sent_transport %d, closed_rtsp %d",
-        ad->id, sip->state, ad->tp.freq, sip->lap, sip->ldp, sip->expect_reply,
-        sip->want_tune, sip->last_cmd, sip->sent_transport,
+        ad->id, sip->state, ad->tp.freq.value_or(0), sip->lap, sip->ldp,
+        sip->expect_reply, sip->want_tune, sip->last_cmd, sip->sent_transport,
         sip->rtsp_socket_closed);
 
-    if (sip->rtsp_socket_closed)
+    if (sip->rtsp_socket_closed || sip->restart_pending)
         return 0;
 
-    if ((ad->tp.freq == 0) &&
+    if ((ad->tp.freq.value_or(0) == 0) &&
         ((sip->state == SATIP_STATE_INACTIVE) ||
          (sip->state == SATIP_STATE_SETUP) || (sip->state == SATIP_STATE_PLAY)))
         return 0;
@@ -1616,8 +1919,10 @@ int satipc_request(adapter *ad) {
         return 0;
     }
 
-    // if TEARDOWN has been recently received then re-start the session
-    if (sip->state == SATIP_STATE_INACTIVE && sip->last_cmd == RTSP_TEARDOWN)
+    // if TEARDOWN has been recently received then re-start the session,
+    // unless the adapter is in error state after giving up (#904)
+    if (sip->state == SATIP_STATE_INACTIVE && !ad->err &&
+        sip->last_cmd == RTSP_TEARDOWN)
         sip->state = SATIP_STATE_SETUP;
 
     // set the init parameters
@@ -1636,7 +1941,10 @@ int satipc_request(adapter *ad) {
 
     if (sip->sent_transport == 0) {
 #ifndef DISABLE_SRT
-        satipc_open_srt(ad, sip);
+        // No SRT socket, no SETUP: never advertise a dead streamid, the
+        // timeout path retries.
+        if (satipc_open_srt(ad, sip))
+            return 0;
 #endif
     }
 
@@ -1671,19 +1979,21 @@ int satipc_commit(adapter *ad) {
 
     LOG("satipc: commit on freq %d, sys %d for adapter %d (expect reply "
         "%d)",
-        ad->tp.freq / 1000, ad->tp.sys, ad->id, sip->expect_reply);
+        ad->tp.freq.value_or(0) / 1000, ad->tp.sys.value_or(SYS_UNDEFINED),
+        ad->id, sip->expect_reply);
 
     sip->want_commit = true;
 
     return satipc_request(ad);
 }
-int satipc_tune(int aid, transponder *tp) {
+int satipc_tune(int aid, transponder *) {
     adapter *ad;
     satipc *sip;
     get_ad_and_sipr(aid, 1);
     LOG("satipc: tuning to freq %d, sys %d for adapter %d (state %d, "
         "expect_reply %d)",
-        ad->tp.freq / 1000, ad->tp.sys, aid, sip->state, sip->expect_reply);
+        ad->tp.freq.value_or(0) / 1000, ad->tp.sys.value_or(SYS_UNDEFINED), aid,
+        sip->state, sip->expect_reply);
     ad->err = 0;
     sip->want_commit = false;
     sip->want_tune = true;
@@ -1692,32 +2002,37 @@ int satipc_tune(int aid, transponder *tp) {
     sip->lap = 0;
     sip->ldp = 0;
     if (sip->restart_when_tune) {
-        if (!sip->rtsp_socket_closed) {
+        if (!sip->rtsp_socket_closed && ad->sock >= 0) {
             LOG("Restart needed for satip adapter %d", sip->id);
-            // Force close the previous RTSP socket
             sip->state = SATIP_STATE_TEARDOWN;
             satipc_request(ad);
             sip->restart_needed = true;
-            sockets_del(ad->sock);
+            // Tune holds the adapter and stream locks and deleting the socket
+            // would lock it after them: the poller closes the old one and
+            // satipc_close_rtsp() starts the new one
+            sip->restart_pending = true;
+            sip->restart_time = getTick();
+            sockets_force_close(ad->sock);
             sip->state = SATIP_STATE_DISCONNECTED;
+        } else if (!sip->restart_pending) {
+            // Start a new rtsp socket
+            satipc_open_rtsp_socket(ad, sip,
+                                    false); // is_init=false for tune restart
         }
-        // Start a new rtsp socket
-        satipc_open_rtsp_socket(ad, sip,
-                                false); // is_init=false for tune restart
     }
     // if TEARDOWN has been already sent and session was destroyed, re-start the
     // session
-    if (sip->state == SATIP_STATE_INACTIVE)
+    if (sip->state == SATIP_STATE_INACTIVE && !sip->restart_pending)
         sip->state = SATIP_STATE_SETUP;
 
     return 0;
 }
 
-fe_delivery_system_t satipc_delsys(int aid, int fd, fe_delivery_system_t *sys) {
+fe_delivery_system_t satipc_delsys(int, int, fe_delivery_system_t *) {
     return (fe_delivery_system_t)0;
 }
 
-std::string satipc_name(int aid, int fd) {
+std::string satipc_name(int aid, int) {
     satipc *sip = get_configured_satip(aid);
 
     if (!sip)
@@ -1728,30 +2043,33 @@ std::string satipc_name(int aid, int fd) {
     return ss.str();
 }
 
-void satipc_free(adapter *ad) {}
+void satipc_free(adapter *) {}
 
-int add_satip_server(char *host, int port, int fe, char delsys, char *source_ip,
-                     satipc_transport_type transport, int no_pids_all) {
+int add_satip_server(char *host, int port, int fe, uint8_t delsys,
+                     char *source_ip, satipc_transport_type transport,
+                     bool no_pids_all) {
     int i, k;
     adapter *ad;
     satipc *sip;
-    for (i = 0; i < MAX_ADAPTERS; i++)
-        if (!a[i] || a[i]->type == 0) {
+    for (i = 0; i < MAX_ADAPTERS; i++) {
+        adapter *slot = get_adapter_slot(i);
+        if (!slot || slot->type == 0) {
             if (is_adapter_disabled(i))
                 continue;
-            if (!a[i])
-                a[i] = adapter_alloc();
+            if (!slot)
+                slot = get_or_alloc_adapter(i);
             if (!satip[i]) {
                 satip[i] = new satipc();
             }
-            if (a[i] && satip[i])
+            if (slot && satip[i])
                 break;
         }
+    }
     if (i == MAX_ADAPTERS)
         LOG_AND_RETURN(1, "MAX_ADAPTERS reached");
 
     sip = satip[i];
-    ad = a[i];
+    ad = get_adapter_slot(i);
     std::lock_guard<SMutex> lock(ad->mutex);
     ad->id = i;
     ad->open = satipc_open_device;
@@ -1801,103 +2119,123 @@ int add_satip_server(char *host, int port, int fe, char delsys, char *source_ip,
         "number "
         "of "
         "devices %d",
-        ad->id, sip->sip, sip->sport, ad->sys[0], get_delsys(ad->sys[0]),
-        get_delsys(ad->sys[1]), sip->satip_fe, a_count);
+        ad->id, sip->sip, sip->sport, ad->sys[0],
+        fe_delsys_map.reverse_lookup(ad->sys[0]).data(),
+        fe_delsys_map.reverse_lookup(ad->sys[1]).data(), sip->satip_fe,
+        a_count);
 
     return sip->id;
 }
 
 // [*][~][DELSYS:][FE_ID@][source_ip/]host[:port]
-void find_satip_adapter(adapter **a) {
-    int i, la;
-    char *sep1, *sep2, *sep;
-    char *arg[50];
+void find_satip_adapter() {
     char host[100];
     char source_ip[100];
     int port;
-    int no_pids_all;
+    bool no_pids_all;
     int fe;
     uint8_t delsys;
 
     if (!opts.satip_servers || !opts.satip_servers[0])
         return;
-    char satip_servers[strlen(opts.satip_servers) + 10];
-    safe_strncpy(satip_servers, opts.satip_servers);
-    la = split(arg, satip_servers, ARRAY_SIZE(arg), ',');
 
-    for (i = 0; i < la; i++) {
+    auto arg = split(opts.satip_servers, ',');
+
+    for (const auto &token_val : arg) {
+        std::string_view token = token_val;
         satipc_transport_type transport =
             opts.satip_rtsp_over_tcp ? SIP_TRANSPORT_TCP : SIP_TRANSPORT_UDP;
-        no_pids_all = 0;
-        if (arg[i][0] == '^') {
-            transport = SIP_TRANSPORT_SRT;
-            arg[i]++;
+        no_pids_all = false;
+
+        if (!token.empty() && token[0] == '^') {
+            token.remove_prefix(1);
 #ifdef DISABLE_SRT
-            FAIL("SRT support is disabled, install libsrt-openssl-dev")
+            FAIL("SRT support is disabled, install libsrt-openssl-dev");
+#else
+            transport = SIP_TRANSPORT_SRT;
 #endif
         }
-
-        if (arg[i][0] == '*') {
+        if (!token.empty() && token[0] == '*') {
             if (transport == SIP_TRANSPORT_TCP)
                 transport = SIP_TRANSPORT_UDP;
             else if (transport == SIP_TRANSPORT_UDP)
                 transport = SIP_TRANSPORT_TCP;
-            arg[i]++;
+            token.remove_prefix(1);
         }
-        if (arg[i][0] == '~') {
-            no_pids_all = 1;
-            arg[i]++;
+        if (!token.empty() && token[0] == '~') {
+            no_pids_all = true;
+            token.remove_prefix(1);
         }
-        sep = NULL;
-        sep2 = NULL;
-        sep1 = strchr(arg[i], ':');
-        if (sep1)
-            sep2 = strchr(sep1 + 1, ':');
-        if (map_intd(arg[i], (char **)fe_delsys, -1) != -1)
-            sep = arg[i];
 
-        if (sep1)
-            *sep1++ = 0;
-        if (sep2)
-            *sep2++ = 0;
+        size_t sep1 = token.find(':');
+        size_t sep2 = std::string_view::npos;
+        if (sep1 != std::string_view::npos) {
+            sep2 = token.find(':', sep1 + 1);
+        }
 
-        if (sep) {
-            if (!sep1) {
-                LOG("Found only the system for satip adapter %s", arg[i]);
+        std::string_view system_part = "";
+        std::string_view host_part = "";
+        std::string_view port_part = "";
+
+        std::string_view first_segment =
+            (sep1 != std::string_view::npos) ? token.substr(0, sep1) : token;
+        if (fe_delsys_map.lookup(first_segment).has_value()) {
+            system_part = first_segment;
+            if (sep1 == std::string_view::npos) {
+                LOG("Found only the system for satip adapter %.*s",
+                    (int)token.size(), token.data());
                 continue;
             }
+            if (sep2 != std::string_view::npos) {
+                host_part = token.substr(sep1 + 1, sep2 - sep1 - 1);
+                port_part = token.substr(sep2 + 1);
+            } else {
+                host_part = token.substr(sep1 + 1);
+            }
         } else {
-            if (sep1)
-                sep2 = sep1;
-            sep1 = arg[i];
+            if (sep1 != std::string_view::npos) {
+                host_part = token.substr(0, sep1);
+                port_part = token.substr(sep1 + 1);
+            } else {
+                host_part = token;
+            }
         }
 
-        if (!sep)
-            sep = (char *)"dvbs2";
-        if (!sep2)
-            sep2 = (char *)"554";
-        delsys = map_int(sep, (char **)fe_delsys);
-        safe_strncpy(host, sep1);
+        if (system_part.empty())
+            system_part = "dvbs2";
+        if (port_part.empty())
+            port_part = "554";
+
+        delsys = fe_delsys_map.lookup(system_part).value_or(SYS_UNDEFINED);
+        port = parse_int(port_part);
+
         fe = -1;
         source_ip[0] = 0;
-        char *pos_at = strchr(host, '@');
-        if (pos_at) {
-            fe = map_int(sep1, NULL);
-            memmove(host, pos_at + 1, strlen(pos_at));
+
+        std::string_view actual_host = host_part;
+        size_t at_pos = actual_host.find('@');
+        if (at_pos != std::string_view::npos) {
+            fe = parse_int(actual_host.substr(0, at_pos));
+            actual_host = actual_host.substr(at_pos + 1);
         }
-        if (strchr(host, '/')) {
-            char *end = strchr(host, '/');
-            _strncpy(source_ip, host, end - host + 1);
-            memmove(host, end + 1, sizeof(host) - 1);
+
+        size_t slash_pos = actual_host.find('/');
+        if (slash_pos != std::string_view::npos) {
+            std::string source_ip_str(actual_host.substr(0, slash_pos));
+            safe_strncpy(source_ip, source_ip_str.c_str());
+            actual_host = actual_host.substr(slash_pos + 1);
         }
-        port = map_int(sep2, NULL);
+
+        std::string host_str(actual_host);
+        safe_strncpy(host, host_str.c_str());
+
         add_satip_server(host, port, fe, delsys, source_ip, transport,
                          no_pids_all);
     }
 }
 
 void detect_tuners_satip(char *host, int port, int *tuners) {
-    int i;
+    size_t i;
     for (i = 0; i < MAX_ADAPTERS; i++)
         if (satip[i] && a[i]) {
             if (!strcmp(satip[i]->sip, host) && (satip[i]->sport == port))
@@ -1906,7 +2244,7 @@ void detect_tuners_satip(char *host, int port, int *tuners) {
 }
 
 void disable_satip_server(char *host, int port) {
-    int i;
+    size_t i;
     for (i = 0; i < MAX_ADAPTERS; i++)
         if (satip[i] && a[i] && a[i]->type == ADAPTER_SATIP) {
             if (!strcmp(satip[i]->sip, host) && (satip[i]->sport == port)) {
@@ -1916,14 +2254,6 @@ void disable_satip_server(char *host, int port) {
             }
         }
 }
-#define MAX_SATIP_XML 20
-typedef struct satip_xml_data {
-    char url[100];
-    char host[64];
-    int port;
-    char xml[4000];
-    int tuners[MAX_DVBAPI_SYSTEMS];
-} Ssatip_xml_data;
 
 Ssatip_xml_data sxd[MAX_SATIP_XML];
 const char *satip_delsys[] = {
@@ -1931,43 +2261,55 @@ const char *satip_delsys[] = {
     "ISDBT",     "ISDBS", "ISDBC", "ATSCT", "ATSCMH", "DMBTH", "CMMB",  "DAB",
     "DVBT2",     "TURBO", "DVBCC", "DVBC2", NULL,     NULL,    NULL,    NULL};
 
-void satip_getxml_data(char *data, int len, void *opaque, Shttp_client *h) {
+int satip_getxml_data(void *data, int len, void *opaque, Shttp_client *h) {
     Ssatip_xml_data *s = (Ssatip_xml_data *)opaque;
     if (!data) // the socket will be closed, process the data;
     {
         char *sep, *eos;
-        char *arg[MAX_DVBAPI_SYSTEMS];
-        char order[MAX_DVBAPI_SYSTEMS];
+        uint8_t order[MAX_DVBAPI_SYSTEMS];
         int i_order = 0;
-        int i, j, la;
+        int i, j;
         safe_strncpy(s->host, h->host);
         s->port = 554;
         sep = strstr(s->xml, "X-SATIP-RTSP-Port:");
         if (sep) {
-            s->port = map_intd(sep + 18, NULL, 554);
+            s->port = parse_int(sep + 18, 554);
         }
         sep = strstr(s->xml, "<satip:X_SATIPCAP");
         if (sep)
             sep = strstr(sep, ">");
         if (!sep) {
             LOG("No satipcap found for %s, XML:\n%s", s->url, s->xml);
-            return;
+            return 0;
         }
         sep++;
         eos = strchr(sep, '<');
         if (eos)
             *eos = 0;
-        la = split(arg, sep, ARRAY_SIZE(arg), ',');
-        for (i = 0; i < la; i++) {
-            int ds = map_intd(arg[i], (char **)satip_delsys, -1);
-            sep = strchr(arg[i], '-');
-            int t = map_intd(sep ? sep + 1 : NULL, NULL, -1);
+
+        auto arg = split(sep, ',');
+        for (const auto &arg_item : arg) {
+            size_t dash = arg_item.find('-');
+            std::string_view system_name = (dash != std::string_view::npos)
+                                               ? arg_item.substr(0, dash)
+                                               : arg_item;
+            auto ds_opt = fe_delsys_map.lookup(system_name);
+            if (!ds_opt) {
+                LOG("Could not determine the delivery system for %.*s",
+                    (int)arg_item.size(), arg_item.data());
+                continue;
+            }
+            fe_delivery_system_t ds = ds_opt.value();
+            int t = parse_int((dash != std::string_view::npos)
+                                  ? arg_item.substr(dash + 1)
+                                  : "",
+                              -1);
             if (ds < 0 || ds >= MAX_DVBAPI_SYSTEMS || t < 0 ||
                 i_order >= (int)sizeof(order)) {
-                LOG("Could not determine the delivery system for %s (%d) "
+                LOG("Could not determine the delivery system for %.*s (%d) "
                     "tuners %d, "
                     "order %d",
-                    arg[i], ds, t, i_order);
+                    (int)arg_item.size(), arg_item.data(), ds, t, i_order);
                 continue;
             }
             s->tuners[ds] = t;
@@ -1994,38 +2336,40 @@ void satip_getxml_data(char *data, int len, void *opaque, Shttp_client *h) {
             getAdaptersCount();
         } else
             LOG("No change for satip xml: %s", s->url);
-        return;
+        return 0;
     }
-    if (len + strlen(s->xml) > sizeof(s->xml)) {
+    size_t xml_len = strlen(s->xml);
+    size_t data_len = static_cast<size_t>(len);
+    if (data_len + xml_len >= sizeof(s->xml)) {
         LOG("too much data from the satip server for URL %s", s->url);
-        return;
+        return 0;
     }
-    _strncpy(s->xml + strlen(s->xml), data, len);
+    memcpy(s->xml + xml_len, data, data_len);
+    s->xml[xml_len + data_len] = 0;
     DEBUGM("%s: %s", __FUNCTION__, s->xml);
+    return 0;
 }
 
-int satip_getxml(void *x) {
-    int i, la;
-    char *arg[MAX_SATIP_XML];
-    char satip_xml[1000];
+int satip_getxml(void *) {
+    size_t i;
     if (!opts.satip_xml)
         return 1;
     memset(sxd, 0, sizeof(sxd));
-    safe_strncpy(satip_xml, opts.satip_xml);
-    la = split(arg, satip_xml, ARRAY_SIZE(arg), ',');
-    for (i = 0; i < la; i++) {
-        safe_strncpy(sxd[i].url, arg[i]);
+    auto arg = split(opts.satip_xml, ',');
+    for (i = 0; i < arg.size() && i < MAX_SATIP_XML; i++) {
+        std::string url_str(arg[i]);
+        safe_strncpy(sxd[i].url, url_str.c_str());
         http_client(sxd[i].url, (void *)satip_getxml_data, &sxd[i]);
     }
     return 0;
 }
 
-char *init_satip_pointer(int len) {
+char *init_satip_pointer(size_t len) {
     char *p = (char *)malloc(len);
     if (p)
         p[0] = 0;
     else
-        LOG("could not allocate %d bytes for satip pointers", len);
+        LOG("could not allocate %zu bytes for satip pointers", len);
     return p;
 }
 

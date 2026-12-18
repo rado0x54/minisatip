@@ -25,12 +25,26 @@
 #include "utils.h"
 #include "utils/testing.h"
 
-#include <linux/dvb/frontend.h>
-#include <string.h>
+#include "httpc.h"
+#include <cstring>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+extern int satip_getxml_data(void *data, int len, void *opaque,
+                             Shttp_client *h);
+extern void satipc_get_pids(adapter *ad, satipc *sip, char *url, int size,
+                            int send_pids);
+extern int satipc_reply(sockets *s);
+extern int satip_close_device(adapter *ad);
+extern int satipc_set_pid(adapter *ad, int pid);
+extern int satipc_del_filters(adapter *ad, int fd, int pid);
+extern void set_adapter_signal(adapter *ad, char *b);
+extern void tune_url(adapter *ad, char *url, int url_len);
 
 int test_get_s2_url_multistream_isi() {
     adapter ad = {};
-    init_dvb_parameters(&ad.tp);
+    ad.tp.clear();
 
     satipc sip = {};
     sip.enabled = 1;
@@ -61,7 +75,7 @@ int test_get_s2_url_multistream_isi() {
 
 int test_get_s2_url_pls_mode_root() {
     adapter ad = {};
-    init_dvb_parameters(&ad.tp);
+    ad.tp.clear();
 
     satipc sip = {};
     sip.enabled = 1;
@@ -96,7 +110,7 @@ int test_get_s2_url_pls_mode_root() {
 
 int test_get_s2_url_pls_mode_gold() {
     adapter ad = {};
-    init_dvb_parameters(&ad.tp);
+    ad.tp.clear();
 
     satipc sip = {};
     sip.enabled = 1;
@@ -133,7 +147,7 @@ int test_get_s2_url_pls_mode_gold() {
 
 int test_get_s2_url_no_multistream() {
     adapter ad = {};
-    init_dvb_parameters(&ad.tp);
+    ad.tp.clear();
 
     satipc sip = {};
     sip.enabled = 1;
@@ -150,19 +164,323 @@ int test_get_s2_url_no_multistream() {
     ad.tp.fec = FEC_2_3;
     ad.tp.ro = ROLLOFF_35;
     ad.tp.plts = PILOT_OFF;
-    // plp_isi, pls_mode, pls_code left as TP_VALUE_UNSET from init
+    // plp_isi, pls_mode, pls_code left as std::nullopt
 
     char url[1000];
     get_s2_url(&ad, url, sizeof(url));
 
-    ASSERT(strstr(url, "isi") == NULL,
-           "ISI should not appear when unset");
+    ASSERT(strstr(url, "isi") == NULL, "ISI should not appear when unset");
     ASSERT(strstr(url, "plsm") == NULL,
            "PLS mode should not appear when unset");
     ASSERT(strstr(url, "plsc") == NULL,
            "PLS code should not appear when unset");
 
     satip[0] = NULL;
+    return 0;
+}
+
+int test_satip_getxml_data_parsing() {
+    Ssatip_xml_data s = {};
+    strcpy(s.xml, "<satip:X_SATIPCAP>DVBS2-4,DVBT-2</satip:X_SATIPCAP>");
+    strcpy(s.url, "http://1.2.3.4/desc.xml");
+
+    Shttp_client h = {};
+    strcpy(h.host, "1.2.3.4");
+
+    satip_getxml_data(NULL, 0, &s, &h);
+
+    ASSERT(s.tuners[SYS_DVBS2] == 4, "Expected 4 tuners for DVBS2");
+    ASSERT(s.tuners[SYS_DVBT] == 2, "Expected 2 tuners for DVBT");
+
+    return 0;
+}
+
+// A tuner= string with fewer than three numbers leaves the signal alone
+int test_set_adapter_signal_short_tuner() {
+    adapter ad = {};
+    ad.strength_multiplier = ad.snr_multiplier = 1;
+    ad.strength = 100;
+    ad.snr = 10;
+    char cut[] = "ver=1.0;src=1;tuner=1,200;pids=0";
+    set_adapter_signal(&ad, cut);
+    ASSERT_EQUAL(ad.strength, 100, "strength changed by a short string");
+    ASSERT_EQUAL(ad.snr, 10, "quality changed by a short string");
+    char full[] = "ver=1.0;src=1;tuner=1,200,1,12,10744,h,dvbs2;pids=0";
+    set_adapter_signal(&ad, full);
+    ASSERT_EQUAL(ad.strength, 200, "strength not read");
+    ASSERT_EQUAL(ad.snr, 12, "quality not read");
+    return 0;
+}
+
+// An unknown delivery system gives an empty tune string
+int test_tune_url_unknown_system() {
+    adapter ad = {};
+    char url[100];
+    memset(url, 'x', sizeof(url));
+    tune_url(&ad, url, sizeof(url) - 1);
+    ASSERT_EQUAL(url[0], 0, "tune string not terminated");
+    return 0;
+}
+
+int test_satipc_get_pids_add_and_del() {
+    adapter ad = {};
+    ad.id = 0; // no adapter registered, get_adapter_pids returns ""
+    char url[1000];
+
+    // combined add + delete must separate the parameters with '&'
+    satipc sip_add_del = {};
+    sip_add_del.lap = 1;
+    sip_add_del.apid[0] = 202;
+    sip_add_del.ldp = 2;
+    sip_add_del.dpid[0] = 201;
+    sip_add_del.dpid[1] = 213;
+    url[0] = 0;
+    satipc_get_pids(&ad, &sip_add_del, url, sizeof(url), 0);
+    ASSERT(strcmp(url, "addpids=202&delpids=201,213") == 0,
+           "addpids and delpids parameters must be separated by '&'");
+    ASSERT(sip_add_del.lap == 0 && sip_add_del.ldp == 0,
+           "pending add/del pids must be cleared after building the URL");
+
+    // add-only must not gain a separator
+    satipc sip_add = {};
+    sip_add.lap = 2;
+    sip_add.apid[0] = 2211;
+    sip_add.apid[1] = 2212;
+    url[0] = 0;
+    satipc_get_pids(&ad, &sip_add, url, sizeof(url), 0);
+    ASSERT(strcmp(url, "addpids=2211,2212") == 0,
+           "add-only URL must be plain addpids=");
+
+    // del-only must not gain a leading separator
+    satipc sip_del = {};
+    sip_del.ldp = 1;
+    sip_del.dpid[0] = 18;
+    url[0] = 0;
+    satipc_get_pids(&ad, &sip_del, url, sizeof(url), 0);
+    ASSERT(strcmp(url, "delpids=18") == 0,
+           "del-only URL must be plain delpids=");
+
+    return 0;
+}
+
+int test_satipc_reply_empty_buffer_ignored() {
+    adapter ad = {};
+    satipc sip = {};
+    adapter *saved_a = a[0];
+    satipc *saved_sip = satip[0];
+    int sp[2];
+    ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0, "socketpair failed");
+
+    ad.id = 0;
+    ad.enabled = 1;
+    sip.enabled = 1;
+    a[0] = &ad;
+    satip[0] = &sip;
+    int id = sockets_add(sp[0], NULL, 0, TYPE_TCP, NULL, NULL, NULL);
+    ASSERT(id >= 0, "sockets_add failed");
+    sockets *s = get_sockets(id);
+    static unsigned char empty[1] = {0};
+    s->buf = empty;
+    s->lbuf = sizeof(empty);
+    s->rlen = 0;
+    s->flags = 0;
+    satipc_reply(s);
+    ASSERT_EQUAL(s->flags, 0, "empty buffer must not grow the socket buffer");
+    ASSERT(s->buf == empty, "empty buffer must leave the socket buffer alone");
+    sockets_del(id);
+    close(sp[1]);
+    a[0] = saved_a;
+    satip[0] = saved_sip;
+    return 0;
+}
+
+static void send_rtsp_reply(sockets *s, char *buf, const char *reply) {
+    strcpy(buf, reply);
+    s->rlen = static_cast<int>(strlen(buf));
+    satipc_reply(s);
+}
+
+static int queue_has(uint16_t *q, int n, int pid) {
+    for (int i = 0; i < n; i++)
+        if (q[i] == pid)
+            return 1;
+    return 0;
+}
+
+// Cancelling a queued pid must drop only that pid; the swap
+// must move the last valid entry, not read past it.
+int test_satipc_cancel_keeps_queued_pids() {
+    adapter ad = {};
+    ad.id = 0;
+    ad.err = 0;
+    satipc *saved_sip = satip[0];
+
+    satipc sip_add = {};
+    sip_add.enabled = 1;
+    satip[0] = &sip_add;
+    satipc_set_pid(&ad, 100);
+    satipc_set_pid(&ad, 200);
+    satipc_set_pid(&ad, 300);
+    satipc_del_filters(&ad, 100, 100);
+    ASSERT(sip_add.lap == 2, "cancel shrinks the add queue by one");
+    ASSERT(queue_has(sip_add.apid, sip_add.lap, 200), "keeps pid 200");
+    ASSERT(queue_has(sip_add.apid, sip_add.lap, 300), "keeps pid 300");
+
+    satipc sip_del = {};
+    sip_del.enabled = 1;
+    satip[0] = &sip_del;
+    satipc_del_filters(&ad, 100, 400);
+    satipc_del_filters(&ad, 100, 500);
+    satipc_del_filters(&ad, 100, 600);
+    satipc_set_pid(&ad, 400);
+    ASSERT(sip_del.ldp == 2, "cancel shrinks the del queue by one");
+    ASSERT(queue_has(sip_del.dpid, sip_del.ldp, 500), "keeps pid 500");
+    ASSERT(queue_has(sip_del.dpid, sip_del.ldp, 600), "keeps pid 600");
+
+    satip[0] = saved_sip;
+    return 0;
+}
+
+// satip_close_device() runs under the adapter lock, so it must leave the
+// sockets to the poller, detached from the adapter, and hand over ad->fe.
+int test_satip_close_device_defers_sockets() {
+    adapter ad = {};
+    satipc sip = {};
+    adapter *saved_a = a[0];
+    satipc *saved_sip = satip[0];
+    int rtsp[2], rtcp[2];
+    ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, rtsp) == 0, "socketpair failed");
+    ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, rtcp) == 0, "socketpair failed");
+
+    ad.id = 0;
+    ad.enabled = 1;
+    sip.enabled = 1;
+    a[0] = &ad;
+    satip[0] = &sip;
+    // satip_close_device() skips id 0, which the server's listener holds
+    int first =
+        sockets_add(open("/dev/null", O_RDONLY), NULL, -1, 0, NULL, NULL, NULL);
+    ad.fe = rtsp[0];
+    ad.fe_sock = sockets_add(rtsp[0], NULL, 0, TYPE_TCP, NULL, NULL, NULL);
+    sip.rtcp_sock = sockets_add(rtcp[0], NULL, 0, TYPE_TCP, NULL, NULL, NULL);
+    ASSERT(ad.fe_sock > 0 && sip.rtcp_sock > 0, "sockets_add failed");
+    int fe_sock = ad.fe_sock, rtcp_sock = sip.rtcp_sock;
+
+    satip_close_device(&ad);
+    ASSERT_EQUAL(ad.fe, -1, "ad->fe would be closed twice");
+    for (int id : {fe_sock, rtcp_sock}) {
+        sockets *s = get_sockets(id);
+        ASSERT(s != NULL, "socket deleted under the adapter lock");
+        ASSERT_EQUAL(s->force_close, 1, "socket not left to the poller");
+        ASSERT_EQUAL(s->sid, -1, "socket still attached to the adapter");
+        sockets_del(id);
+    }
+    ASSERT(fcntl(rtsp[0], F_GETFD) == -1, "RTSP handle not closed");
+    sockets_del(first);
+    close(rtsp[1]);
+    close(rtcp[1]);
+    a[0] = saved_a;
+    satip[0] = saved_sip;
+    return 0;
+}
+
+int test_satipc_reject_teardown_then_retry() {
+    adapter ad = {};
+    satipc sip = {};
+    sockets s = {};
+    char buf[512];
+    adapter *saved_a = a[0];
+    satipc *saved_sip = satip[0];
+
+    ad.id = 0;
+    ad.enabled = 1;
+    ad.tp.clear();
+    ad.tp.freq = 11362000;
+    ad.sid_cnt = 1;
+    ad.sock = -1;
+    ad.fe_sock = -1;
+    sip.enabled = 1;
+    sip.state = SATIP_STATE_PLAY;
+    sip.stream_id = 308;
+    strcpy(sip.session, "EDCD7C81");
+    a[0] = &ad;
+    satip[0] = &sip;
+
+    s.sid = 0;
+    s.id = 1;
+    s.sock = -1;
+    s.buf = (unsigned char *)buf;
+
+    // 503 to PLAY releases the session, then retries like 454
+    send_rtsp_reply(&s, buf,
+                    "RTSP/1.0 503 Service Unavailable\r\nCSeq: 110\r\n\r\n");
+    ASSERT(ad.err == 0, "503 must not flag the adapter in error");
+    ASSERT(sip.state == SATIP_STATE_TEARDOWN, "503 must move to TEARDOWN");
+    ASSERT(sip.stream_id == -1, "TEARDOWN must drop the stream");
+
+    // The TEARDOWN reply restarts the session with a fresh SETUP
+    sip.ignore_packets = false;
+    send_rtsp_reply(&s, buf, "RTSP/1.0 200 OK\r\nCSeq: 111\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_SETUP,
+           "TEARDOWN reply must restart the session");
+    ASSERT(sip.ignore_packets, "a fresh SETUP must follow the teardown");
+
+    // 503 with no session retries the SETUP at once
+    sip.stream_id = -1;
+    sip.state = SATIP_STATE_SETUP;
+    sip.ignore_packets = false;
+    send_rtsp_reply(&s, buf,
+                    "RTSP/1.0 503 Service Unavailable\r\nCSeq: 112\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_SETUP,
+           "503 without session must retry SETUP");
+    ASSERT(sip.ignore_packets, "SETUP must go out right after the 503");
+
+    // 503 while in error stays parked
+    ad.err = 1;
+    sip.state = SATIP_STATE_SETUP;
+    sip.ignore_packets = false;
+    send_rtsp_reply(&s, buf,
+                    "RTSP/1.0 503 Service Unavailable\r\nCSeq: 113\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_INACTIVE,
+           "503 must not retry while in error");
+    ASSERT(!sip.ignore_packets, "no SETUP may follow while in error");
+
+    // TEARDOWN completing while in error must not restart the session
+    ad.err = 0;
+    sip.state = SATIP_STATE_PLAY;
+    sip.stream_id = 310;
+    strcpy(sip.session, "AA112233");
+    send_rtsp_reply(&s, buf,
+                    "RTSP/1.0 503 Service Unavailable\r\nCSeq: 114\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_TEARDOWN, "503 must move to TEARDOWN");
+    ad.err = 1; // error raised while the TEARDOWN was in flight
+    sip.ignore_packets = false;
+    send_rtsp_reply(&s, buf, "RTSP/1.0 200 OK\r\nCSeq: 115\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_INACTIVE,
+           "TEARDOWN reply must park the adapter while in error");
+    ASSERT(!sip.ignore_packets, "no SETUP may restart while in error");
+
+    // 454 without error still restarts the session (expiry recovery)
+    ad.err = 0;
+    sip.state = SATIP_STATE_PLAY;
+    sip.stream_id = 309;
+    send_rtsp_reply(&s, buf,
+                    "RTSP/1.0 454 Session Not Found\r\nCSeq: 116\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_SETUP,
+           "454 must restart the session when healthy");
+
+    // 454 while in error stays parked
+    ad.err = 1;
+    sip.state = SATIP_STATE_INACTIVE;
+    sip.ignore_packets = false;
+    send_rtsp_reply(&s, buf,
+                    "RTSP/1.0 454 Session Not Found\r\nCSeq: 117\r\n\r\n");
+    ASSERT(sip.state == SATIP_STATE_INACTIVE,
+           "454 must not restart while in error");
+    ASSERT(!sip.ignore_packets, "no SETUP may follow while in error");
+
+    a[0] = saved_a;
+    satip[0] = saved_sip;
     return 0;
 }
 
@@ -179,6 +497,24 @@ int main() {
               "test get_s2_url forwards PLS code with GOLD mode");
     TEST_FUNC(test_get_s2_url_no_multistream(),
               "test get_s2_url omits multistream params when unset");
+    TEST_FUNC(test_satip_getxml_data_parsing(),
+              "test satip_getxml_data parses satipcap delivery systems");
+    TEST_FUNC(test_set_adapter_signal_short_tuner(),
+              "testing a short tuner= string from the server");
+    TEST_FUNC(test_tune_url_unknown_system(),
+              "testing the tune string for an unknown system");
+    TEST_FUNC(test_satipc_get_pids_add_and_del(),
+              "test satipc_get_pids separates addpids/delpids with '&'");
+    TEST_FUNC(test_satip_close_device_defers_sockets(),
+              "testing satip_close_device leaves its sockets to the poller");
+    TEST_FUNC(test_satipc_reject_teardown_then_retry(),
+              "test rejected SETUP tears down and retries");
+    TEST_FUNC(test_satipc_cancel_keeps_queued_pids(),
+              "test cancelling a queued pid keeps the rest");
+    TEST_FUNC(test_satipc_reply_empty_buffer_ignored(),
+              "test satipc_reply ignores an empty buffer");
 
+    fflush(stdout);
+    free_all_adapters();
     return 0;
 }

@@ -23,7 +23,8 @@ typedef struct struct_opts {
     int run_pid;
     char *disc_host; // discover host
     char uuid[UUID_STR_LEN];
-    unsigned int log, debug, slog, start_rtp, http_port;
+    unsigned int log, debug, slog;
+    int start_rtp, http_port;
     int timeout_sec;
     int force_sadapter, force_tadapter, force_cadapter;
     int daemon;
@@ -43,8 +44,9 @@ typedef struct struct_opts {
     int dvbapi_offset;
     int drop_encrypted;
     int pids_all_no_dec;
+    int sdt_charset; // DVB_CHARSET_*, --sdt-charset
     int rtsp_port;
-    uint8_t netcv_count;
+    int netcv_count;
     char *netcv_if;
     char *playlist;     // pre-wrapped <satip:X_SATIPM3U> XML for /desc.xml
     char *playlist_arg; // raw -p argument (for FS resolution + HDHR activation)
@@ -53,6 +55,8 @@ typedef struct struct_opts {
     int use_demux_device;
     float strength_multiplier, snr_multiplier;
     char enigma;
+    char enigma_ddci;
+    char hw_descrambler;
 #ifndef DISABLE_SATIPCLIENT
     char *satip_servers;
     char *satip_xml;
@@ -62,7 +66,7 @@ typedef struct struct_opts {
     const char *xml_path;
     int th_priority;
     int diseqc_fast;
-    int diseqc_addr;
+    uint8_t diseqc_addr;
     int diseqc_committed_no;
     int diseqc_uncommitted_no;
     int diseqc_before_cmd;
@@ -94,7 +98,8 @@ typedef struct struct_opts {
 #endif
 } struct_opts_t;
 
-void parse_dvbapi_opt(char *optarg, struct_opts_t *optz);
+void parse_dvbapi_opt(const char *arg, struct_opts_t *optz);
+int parse_sdt_charset_opt(const char *arg);
 
 extern struct_opts_t opts;
 

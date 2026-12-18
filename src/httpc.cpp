@@ -25,44 +25,36 @@
 
 #define DEFAULT_LOG LOG_HTTP
 
-Shttp_client *httpc[MAX_HTTPC];
-SMutex httpc_mutex;
+SegmentedPool<Shttp_client *, HTTPC_BUCKETS, MAX_HTTPC> httpc;
 
 int http_client_add() {
 
-    Shttp_client *h;
-    std::lock_guard<SMutex> lock(httpc_mutex);
-    int i = find_new_id((void **)httpc, MAX_HTTPC);
-    if (i == -1) {
+    Shttp_client *h = httpc.obtain();
+    if (!h) {
         LOG_AND_RETURN(-1, "Could not add new http client");
     }
-    if (!httpc[i])
-        httpc[i] = new Shttp_client();
-    if (!httpc[i])
-        LOG_AND_RETURN(-1, "%s failed for id %d", __FUNCTION__, i);
-
-    h = httpc[i];
-    h->id = i;
+    int i = h->id;
+    std::lock_guard<SMutex> lock(h->mutex);
     h->opaque = NULL;
-    h->enabled = 1;
     memset(h->host, 0, sizeof(h->host));
     memset(h->req, 0, sizeof(h->req));
     h->port = 0;
+    h->enabled = 1;
     LOG("returning new http client %d", i);
 
     return i;
 }
 
 int http_client_del(int i) {
-    Shttp_client *h;
-    std::lock_guard<SMutex> lock(httpc_mutex);
-    h = get_httpc(i);
+    Shttp_client *h = get_httpc(i);
     if (!h)
         return 0;
 
-    std::lock_guard<SMutex> lock2(h->mutex);
-
+    std::lock_guard<SMutex> lock(h->mutex);
+    if (!h->enabled)
+        return 0;
     h->enabled = 0;
+    h->allocated = false;
     LOGM("Stopping http client %d", i);
     return 0;
 }
@@ -122,7 +114,7 @@ int http_client(char *url, void *callback, void *opaque) {
     h->port = 80;
     sep = strchr(h->host, ':');
     if (sep) {
-        h->port = map_intd(sep + 1, NULL, 80);
+        h->port = parse_int(sep + 1, 80);
     }
     if (!sep)
         sep = strchr(h->host, '/');
@@ -134,7 +126,7 @@ int http_client(char *url, void *callback, void *opaque) {
     if (!req)
         req = (char *)"/";
 
-    sock = tcp_connect(h->host, h->port, NULL, 0);
+    sock = tcp_connect_src(h->host, h->port, NULL, 0, bind_dev_ip());
     if (sock < 0)
         LOG_AND_RETURN(1, "%s: connect to %s:%d failed", __FUNCTION__, h->host,
                        h->port);

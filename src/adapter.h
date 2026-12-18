@@ -3,6 +3,8 @@
 #include "dvb.h"
 #include "minisatip.h"
 
+#include <array>
+#include <atomic>
 #include <string>
 #include <unordered_set>
 typedef struct ca_device ca_device_t;
@@ -35,6 +37,10 @@ typedef struct ca_device ca_device_t;
 #define MAX_PMT_FOR_ADAPTER 255
 
 #define MAX_PIDS 128
+// Minimum usable pid count per adapter. A demux failure must never cap an
+// adapter below this; failures below it are reported, not 200 OK.
+#define MIN_ADAPTER_PIDS 16
+extern SMutex ca_mask_mutex;
 #define PID_STREAM_ID_UNDEFINED -1
 #define PID_STATE_INACTIVE 0
 #define PID_STATE_ACTIVE 1
@@ -42,8 +48,8 @@ typedef struct ca_device ca_device_t;
 #define PID_STATE_DELETED 3
 
 typedef struct struct_pid {
-    int16_t pid; // pid for this demux - not used
-    int16_t pmt, filter;
+    int pid; // pid for this demux - not used
+    int pmt, filter;
     char flags;                 // PID_STATE...
     int fd;                     // fd for this demux
     int cc_err, cc_err2;        // counter errors
@@ -51,19 +57,24 @@ typedef struct struct_pid {
                                 // to sort the pids
     int dec_err;                // decrypt errors, continuity counters
     uint8_t is_decrypted;       // Set when first decrypted
-    int16_t cc, cc1, cc2;
+    int cc, cc2;
+    int16_t cc1; // buffer_to_ts() takes an int16_t counter
     int sock; // sock_id
 #ifdef CRC_TS
     uint32_t crc;
     int count;
 #endif
-    std::unordered_set<int16_t> sid;
+    std::unordered_set<int> sid;
     bool has_stream(int id) { return sid.count(id) > 0; }
+    // Subscription order: ++pid_order_seq when the first client sid is
+    // added, 0 when no client sid is left. Smaller wins PMT contention.
+    uint32_t order = 0;
 } SPid;
 
 typedef struct struct_adapter adapter;
 struct struct_adapter {
-    char enabled;
+    // is_adapter_active() and others read it without the adapter lock
+    std::atomic<char> enabled = 0;
     SMutex mutex;
     char type; // available on the system
     int fe = -1, dmx, dvr = -1;
@@ -77,11 +88,23 @@ struct struct_adapter {
     std::string adapter_name;
     char flush, updating_pids;
     int pids_updates;
+    // Monotonic source for SPid.order on this adapter, atomic so
+    // concurrent mark_pid_add calls never share or lose a value.
+    std::atomic<uint32_t> pid_order_seq = 0;
+    // 0 means unordered: skip it even when the sequence wraps.
+    uint32_t next_pid_order() {
+        uint32_t seq =
+            pid_order_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (seq == 0)
+            seq = pid_order_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+        return seq;
+    }
     // physical adapter, physical frontend number
     fe_delivery_system_t sys[MAX_DELSYS];
     transponder tp;
     SPid pids[MAX_PIDS];
-    int ca_mask;
+    // Writers take ca_mask_mutex; readers re-read every pass.
+    std::atomic<int> ca_mask = 0;
     int master_sid; // first SID, the one that controls the tuning
     int sid_cnt;    // number of streams
     int sock, fe_sock;
@@ -101,13 +124,13 @@ struct struct_adapter {
     uint16_t db;  // if MAX_DB then no value, else value is dB*10 of the adapter
     float strength_multiplier, // final value: strength * strength_multipler,
         snr_multiplier;        // same for snr
-    char force_tuner_signal;   // Values: TUNER_FORCE_*
+    int force_tuner_signal;    // Values: TUNER_FORCE_*
     float db_snr_map;          // modulation scale value for dB SNR conversion
     uint32_t pid_err, dec_err; // detect pids received but not part of any
                                // stream, decrypt errors
     diseqc diseqc_param;
     int diseqc_multi;
-    int8_t absolute_table[MAX_SOURCES];
+    int absolute_table[MAX_SOURCES];
     int old_diseqc;
     int old_hiband;
     int old_pol;
@@ -116,15 +139,19 @@ struct struct_adapter {
                     // the buffer
     int pat_processed;
     int wait_new_stream, wait_transponder_id;
+    int drop_buffer; // set by tune(), the DVR socket action empties the buffer
     int threshold;
     int active_pids, max_active_pids, max_pids;
     int active_demux_pids;
     int is_t2mi;
-    uint64_t tune_time;
+    int64_t tune_time;
+    int lock_retries;        // switch resends in the current no-lock period
+    int64_t lock_retry_time; // start of the current retry delay
+    bool lock_retry_armed;
     pthread_t thread;
     char thread_name[5];
     char null_packets;
-    char drop_encrypted;
+    int drop_encrypted;
     char failed_adapter; // failed adapters will not be closed due to timeout
                          // nor chosen in get_free_adapters
 #ifndef DISABLE_PMT
@@ -156,9 +183,16 @@ struct struct_adapter {
     // if it has been removed (e.g. USB unplug). NULL => always present
     // — legacy backends with no notion of removable hardware.
     int (*is_present)(adapter *ad);
+    bool is_incompatible(int pol, const std::optional<int> &hiband,
+                         int pos) const {
+        return pol != old_pol ||
+               (hiband.has_value() && *hiband != old_hiband) ||
+               pos != old_diseqc;
+    }
 };
 
-extern adapter *a[MAX_ADAPTERS];
+extern std::array<adapter *, MAX_ADAPTERS> a;
+extern int fe_map[2 * MAX_ADAPTERS];
 extern int a_count;
 extern char absolute_switch;
 extern char do_dump_pids;
@@ -169,22 +203,30 @@ int getAdaptersCount();
 adapter *adapter_alloc();
 int adapter_register(adapter *ad);
 int adapter_find_by_fn(int fn);
+// a[aid] for a valid aid, allocated when missing
+adapter *get_or_alloc_adapter(int aid);
+void adapter_resize_buffers();
 int close_adapter(int na);
+void free_all_adapters();
 int get_free_adapter(transponder *tp);
+// Out-of-range attrs when no usable adapter can serve tp, else "" (busy).
+std::string out_of_range_attrs(transponder *tp);
 int set_adapter_for_stream(int sid, int aid);
 void close_adapter_for_stream(int sid, int aid, int close_stream);
+// 0 ok, -2 slave conflict on busy adapter, -1 pid/resource failure.
 int set_adapter_parameters(int aid, int sid, transponder *tp);
-void mark_pids_deleted(int aid, int sid, char *pids);
-int mark_pids_add(int sid, int aid, char *pids);
+void mark_pids_deleted(int aid, int sid, const char *pids);
 int mark_pid_add(int sid, int aid, int _pid);
 void mark_pid_deleted(int aid, int sid, int _pid, SPid *p);
+// True when a real client stream (not scanner/filter/DDCI marks) owns the pid.
+int spid_has_client_sid(SPid *p);
 int update_pids(int aid);
 int tune(int aid, int sid);
 void post_tune(adapter *ad);
 SPid *find_pid(int aid, int p);
 adapter *get_adapter1(int aid, const char *file, int line);
 inline adapter *get_configured_adapter_nw(int aid);
-char *describe_adapter(int sid, int aid, char *dad, int ld);
+char *describe_adapter(int sid, int aid, char *dad, size_t ld);
 void dump_pids(int aid);
 void sort_pids(int aid);
 void enable_adapters(char *o);
@@ -213,14 +255,22 @@ void set_signal_multiplier(char *o);
 int signal_thread(sockets *s);
 int close_adapter_for_socket(sockets *s);
 int compare_tunning_parameters(int aid, transponder *tp);
+bool fe_pin_matches_adapter(int aid, const transponder *tp);
 void request_adapter_close(adapter *ad);
 int compare_slave_parameters(adapter *ad, transponder *tp);
 int get_absolute_source_for_adapter(int aid, int src, int sys);
 void set_absolute_src(char *o);
 void adapter_commit(adapter *ad);
 #define get_adapter(a) get_adapter1(a, __FILE__, __LINE__)
-#define get_adapter_nw(aid)                                                    \
-    ((aid >= 0 && aid < MAX_ADAPTERS && a[aid] && a[aid]->enabled) ? a[aid]    \
-                                                                   : NULL)
+// a[aid] (nullptr when not allocated), nullptr for an invalid aid
+inline adapter *get_adapter_slot(int aid) {
+    if (aid < 0 || aid >= MAX_ADAPTERS)
+        return nullptr;
+    return a[static_cast<size_t>(aid)];
+}
+inline adapter *get_adapter_nw(int aid) {
+    adapter *ad = get_adapter_slot(aid);
+    return ad && ad->enabled ? ad : nullptr;
+}
 
 #endif

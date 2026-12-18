@@ -683,7 +683,7 @@ static int newcamd_connect_one(SNewcamdConn *c) {
     c->last_connect_attempt = now;
 
     SNewcamdEndpoint *e = &endpoints[c->endpoint_idx];
-    int fd = tcp_connect(e->host, e->port, NULL, 0);
+    int fd = tcp_connect_src(e->host, e->port, NULL, 0, bind_dev_ip());
     if (fd < 0) {
         LOG("newcamd[%d]: tcp_connect %s:%d failed", c->idx, e->host, e->port);
         return -1;
@@ -793,15 +793,58 @@ static void free_pmt_key(SNewcamdPmtKey *k) {
     free(k);
 }
 
-static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt) {
+static bool is_our_pmt_key(const void *p) {
+    if (!p)
+        return false;
+    for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
+        if (pmt_keys[i] == p)
+            return true;
+    return false;
+}
+
+// A PMT update (new version) keeps the key while its ECM pid is still
+// listed for the key's CAID; otherwise the key is dropped and rebuilt.
+static bool pmt_update_keeps_key(SPMT *pmt, SNewcamdPmtKey *k) {
+    SNewcamdConn *c = (k->conn_idx >= 0 && k->conn_idx < nconns)
+                          ? conns[k->conn_idx]
+                          : NULL;
+    if (!c)
+        return false;
+    for (int i = 0; i < pmt->caids; i++) {
+        SPMTCA *ca = pmt->ca[i];
+        if (ca && ca->id == c->caid && ca->pid == k->ecm_pid)
+            return true;
+    }
+    return false;
+}
+
+static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
     if (nconns == 0)
         return TABLES_RESULT_ERROR_NORETRY;
 
-    // pmt->opaque is a single slot shared with dvbapi; if someone else
-    // already claimed this PMT (e.g. --dvbapi running alongside us),
-    // stand down so del_pmt doesn't try to free the wrong object.
-    if (pmt->opaque)
-        return TABLES_RESULT_ERROR_NORETRY;
+    if (pmt->opaque) {
+        SNewcamdPmtKey *k = (SNewcamdPmtKey *)pmt->opaque;
+        bool ours, keep = false;
+        {
+            std::lock_guard<SMutex> lock(conns_mutex);
+            ours = is_our_pmt_key(k);
+            if (ours)
+                keep = pmt_update_keeps_key(pmt, k);
+        }
+        // pmt->opaque is shared with dvbapi: stand down if someone else
+        // claimed this PMT, so del_pmt doesn't free the wrong object.
+        if (!ours)
+            return TABLES_RESULT_ERROR_NORETRY;
+        if (keep) {
+            LOG("newcamd: ca_add_pmt pmt=%d %s, keeping ecm_pid=%d", pmt->id,
+                update ? "update" : "re-add", k->ecm_pid);
+            return TABLES_RESULT_OK;
+        }
+        LOG("newcamd: ca_add_pmt pmt=%d ECM pid %d no longer listed, "
+            "rebuilding", pmt->id, k->ecm_pid);
+        free_pmt_key(k);
+        pmt->opaque = NULL;
+    }
 
     // A PMT may list several CAIDs across providers; we pick the first one
     // we have a configured reader for and wire up a single decode for it.

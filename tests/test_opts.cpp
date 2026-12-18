@@ -19,6 +19,7 @@
  */
 
 #include "opts.h"
+#include "utils/dvb/dvb_support.h"
 #include "utils/testing.h"
 #include <stdio.h>
 #include <string.h>
@@ -30,10 +31,10 @@ void _reset_dvbapi_opts() {
     memset(opts.dvbapi_host, 0, sizeof(opts.dvbapi_host));
 }
 
-void _parse_dvbapi_opt(char *optarg) {
-    LOG("Parsing \"%s\"", optarg);
+void _parse_dvbapi_opt(const char *arg) {
+    LOG("Parsing \"%s\"", arg);
     _reset_dvbapi_opts();
-    parse_dvbapi_opt(optarg, &opts);
+    parse_dvbapi_opt(arg, &opts);
 }
 
 int test_parse_dvbapi_opt() {
@@ -46,6 +47,10 @@ int test_parse_dvbapi_opt() {
            "opts.dvbapi_host != \"/tmp/camd.socket\"");
 
     // Socket with offset or port doesn't make sense, so skip checking those
+
+    // Offset without a host
+    _parse_dvbapi_opt(",1");
+    ASSERT(opts.dvbapi_offset == 1, "opts.dvbapi_offset != 1");
 
     // Host
     _parse_dvbapi_opt("192.168.1.100");
@@ -90,9 +95,24 @@ int test_parse_dvbapi_opt() {
     return 0;
 }
 
+int test_parse_sdt_charset_opt() {
+    ASSERT(parse_sdt_charset_opt("auto") == DVB_CHARSET_AUTO,
+           "auto should select AUTO");
+    ASSERT(parse_sdt_charset_opt("latin1") == DVB_CHARSET_LATIN1,
+           "latin1 should select LATIN1");
+    ASSERT(parse_sdt_charset_opt("iso-8859-1") == DVB_CHARSET_LATIN1,
+           "iso-8859-1 should select LATIN1");
+    ASSERT(parse_sdt_charset_opt("iso8859-1") == DVB_CHARSET_LATIN1,
+           "iso8859-1 should select LATIN1");
+    ASSERT(parse_sdt_charset_opt("utf8") == -1, "utf8 should be invalid");
+    ASSERT(parse_sdt_charset_opt("") == -1, "empty should be invalid");
+    return 0;
+}
+
 int main() {
     opts.log = 255;
     strcpy(thread_info[thread_index].thread_name, "test_opts");
     TEST_FUNC(test_parse_dvbapi_opt(), "parse_dvbapi_offset() failed");
+    TEST_FUNC(test_parse_sdt_charset_opt(), "parse_sdt_charset_opt() failed");
     return 0;
 }

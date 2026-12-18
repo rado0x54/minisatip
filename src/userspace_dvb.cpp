@@ -537,11 +537,12 @@ int dvb_tune(int aid, transponder *tp) {
     if (!st || !st->handle) return -1;
 
     dvb_tune_params_t p = {};
-    p.delsys       = static_cast<uint32_t>(tp->sys);
-    p.freq_hz      = static_cast<uint32_t>(tp->freq) * 1000u;
-    p.bandwidth_hz = static_cast<uint32_t>(tp->bw);
-    p.symbol_rate  = static_cast<uint32_t>(tp->sr);
-    p.stream_id    = tp->plp_isi >= 0 ? tp->plp_isi : -1;
+    // Unset fields get the defaults init_dvb_parameters() used to apply
+    p.delsys       = static_cast<uint32_t>(tp->sys.value_or(SYS_UNDEFINED));
+    p.freq_hz      = static_cast<uint32_t>(tp->freq.value_or(0)) * 1000u;
+    p.bandwidth_hz = static_cast<uint32_t>(tp->bw.value_or(8000000));
+    p.symbol_rate  = static_cast<uint32_t>(tp->sr.value_or(0));
+    p.stream_id    = tp->plp_isi.value_or(-1) >= 0 ? *tp->plp_isi : -1;
 
     DVBDBG("userspace_dvb tune(aid=%d): -> engine: delsys=%u freq=%u bw=%u "
            "sr=%u stream_id=%d", aid, p.delsys, p.freq_hz, p.bandwidth_hz,
@@ -875,8 +876,8 @@ dvb_hotplug_bridge_t bridge_of_discover(int handle_idx,
 
 /* ---- Public entry points ---------------------------------------- */
 
-void find_userspace_dvb_adapter(adapter **a) {
-    (void)a;   /* adapter_register manages a[] under a_mutex. */
+void find_userspace_dvb_adapter() {
+    /* adapter_register manages a[] under a_mutex. */
 
     /* Plumb the firmware directory into linuxdvbkpi before any
      * engine open — chip drivers' request_firmware() resolves
