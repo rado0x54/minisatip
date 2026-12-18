@@ -26,6 +26,8 @@
 
 void init_newcamd();
 void parse_newcamd_opt(char *arg);
+// True if newcamd descrambles this PMT; dvbapi then stands down.
+bool newcamd_owns_pmt(int pmt_id);
 
 #endif // NEWCAMD_H
 #endif // !DISABLE_NEWCAMD

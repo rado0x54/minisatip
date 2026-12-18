@@ -24,6 +24,7 @@
 #include "api/variables.h"
 #include "dvb.h"
 #include "minisatip.h"
+#include "newcamd.h"
 #include "pmt.h"
 #include "socketworks.h"
 #include "tables.h"
@@ -942,6 +943,14 @@ int dvbapi_add_pmt(adapter *ad, SPMT *pmt, int update) {
                        "%s: Disabling dvbapi on DDCI adapter %d", __FUNCTION__,
                        ad->id);
     }
+
+#ifndef DISABLE_NEWCAMD
+    // One descrambler per PMT; checked under pmt->mutex, as newcamd does.
+    if (newcamd_owns_pmt(pmt->id))
+        LOG_AND_RETURN(TABLES_RESULT_ERROR_NORETRY,
+                       "%s: pmt %d is descrambled by newcamd", __FUNCTION__,
+                       pmt->id);
+#endif
 
     if (sock < 0) {
         LOG_AND_RETURN(TABLES_RESULT_ERROR_RETRY,

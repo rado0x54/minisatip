@@ -835,10 +835,18 @@ static bool pmt_keeps_key_locked(adapter *ad, SPMT *pmt, SNewcamdPmtKey *k) {
     return false;
 }
 
+bool newcamd_owns_pmt(int pmt_id) {
+    std::lock_guard<SMutex> lock(conns_mutex);
+    return find_pmt_key_locked(pmt_id) != NULL;
+}
+
 static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
     if (nconns == 0)
         return TABLES_RESULT_ERROR_NORETRY;
 
+    // Held from the ownership check to the claim; dvbapi_add_pmt does the
+    // same, so only one descrambler wins a PMT (order: pmt -> conns).
+    std::lock_guard<SMutex> plock(pmt->mutex);
     SNewcamdPmtKey *k;
     bool keep = false;
     {
@@ -856,11 +864,9 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
         LOG("newcamd: ca_add_pmt pmt=%d key no longer matches, rebuilding",
             pmt->id);
         free_pmt_key(k);
-    } else {
+    } else if (pmt->opaque) {
         // One descrambler per PMT: a set opaque means dvbapi has it.
-        std::lock_guard<SMutex> plock(pmt->mutex);
-        if (pmt->opaque)
-            return TABLES_RESULT_ERROR_NORETRY;
+        return TABLES_RESULT_ERROR_NORETRY;
     }
 
     // A PMT may list several CAIDs across providers; we pick the first one
