@@ -19,6 +19,8 @@ on:
 env:
   DVB_LIBUSB_REF: v0.2.0
   LIBUSB_VERSION: "1.0.27"
+  OPENSSL_VERSION: "3.5.10"
+  SRT_VERSION: "1.5.7"
 
 jobs:
   validate:
@@ -66,6 +68,8 @@ jobs:
           - runner: macos-15
             arch: arm64-darwin
     runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.arch == 'arm64-darwin' && '14.0' || '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -90,35 +94,25 @@ jobs:
       - name: Install build deps (macOS)
         if: runner.os == 'macOS'
         run: |
-          # libdvbcsa is built from source below (we need the ICAM
-          # extension, not in the brew formula). libusb + srt + openssl
-          # come from brew; dvb-libusb's DVB_LIBUSB_PREFER_LIBUSB_STATIC
-          # option below forces libusb to resolve to its .a even though
-          # the .dylib sits beside it.
-          brew install --quiet cmake pkg-config autoconf libtool automake wget \
-            libusb srt openssl@3
+          brew install --quiet cmake pkg-config autoconf libtool automake wget
 
-      - name: Build libusb-1.0 static (Linux, --disable-udev)
-        if: runner.os == 'Linux'
+      - name: Build static libusb
         run: |
           set -eux
-          # Ubuntu's apt libusb-1.0-0-dev compiles libusb with udev
-          # support, which means libusb-1.0.a has unresolved -ludev
-          # references — and Ubuntu doesn't ship libudev.a. Building
-          # libusb ourselves with --disable-udev sidesteps the whole
-          # chain. We don't use libusb hotplug, so the loss is moot.
+          udev_flag=
+          if [ "$RUNNER_OS" = Linux ]; then
+            udev_flag=--disable-udev
+          fi
           wget -q "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.tar.bz2"
           tar xf "libusb-${LIBUSB_VERSION}.tar.bz2"
           cd "libusb-${LIBUSB_VERSION}"
           ./configure \
-            --disable-shared --enable-static --disable-udev \
+            --disable-shared --enable-static ${udev_flag:+"$udev_flag"} \
             --prefix="$GITHUB_WORKSPACE/libusb-install"
           make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
           make install
 
       - name: Build libdvbcsa (with ICAM) from source
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '14.0' || '' }}
         run: |
           set -eux
           # oe-mirrors/libdvbcsa (the fork upstream minisatip points to)
@@ -136,18 +130,28 @@ jobs:
           make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
           make install
 
-      - name: Force static-only brew prefixes (macOS)
+      - name: Build static OpenSSL and SRT (macOS)
         if: runner.os == 'macOS'
         run: |
-          # Apple's ld has no -static flag, so we coerce static linking
-          # by removing the .dylib/.tbd siblings from each brew prefix
-          # we depend on. With only .a left in the prefix the linker
-          # has nothing else to pick. Safe because runners are
-          # ephemeral. openssl@3 is keg-only so its dylibs live under
-          # opt/openssl@3 rather than /opt/homebrew/lib.
-          for prefix in $(brew --prefix libusb) $(brew --prefix srt) $(brew --prefix openssl@3); do
-            rm -fv "$prefix"/lib/*.dylib "$prefix"/lib/*.tbd 2>/dev/null || true
-          done
+          # Homebrew bottles target the runner OS. Build for macOS 14.
+          set -eux
+          prefix="$GITHUB_WORKSPACE/macos-deps"
+          jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+          wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          tar xf "openssl-${OPENSSL_VERSION}.tar.gz"
+          (
+            cd "openssl-${OPENSSL_VERSION}"
+            ./Configure darwin64-arm64-cc no-shared no-tests --prefix="$prefix"
+            make -j"$jobs"
+            make install_sw
+          )
+          git clone --depth 1 --branch "v$SRT_VERSION" https://github.com/Haivision/srt.git srt-src
+          cmake -S srt-src -B srt-build -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DENABLE_APPS=OFF \
+            -DUSE_OPENSSL_PC=OFF -DSRT_USE_OPENSSL_STATIC_LIBS=ON \
+            -DOPENSSL_ROOT_DIR="$prefix"
+          cmake --build srt-build -j"$jobs"
+          cmake --install srt-build
 
       - name: Check out dvb-libusb
         uses: actions/checkout@v6
@@ -170,10 +174,8 @@ jobs:
           # references AES_wrap_key/AES_unwrap_key, which OpenSSL 3.x's
           # libcrypto.a no longer exports (moved to the legacy provider
           # that isn't pulled in statically). Re-enable once we either
-          # build openssl+libsrt from source (catalinii style) or
+          # build openssl+libsrt from source for Linux (catalinii style) or
           # Ubuntu's libsrt-openssl-dev gets rebuilt to not need those.
-          # macOS keeps SRT enabled — brew's openssl@3 + libsrt are
-          # built against each other compatibly.
           cmake -B build \
             -DUSERSPACE_DVB=ON \
             -DDVB_LIBUSB_SOURCE_DIR="$PWD/dvb-libusb" \
@@ -187,29 +189,25 @@ jobs:
 
       - name: Configure minisatip (macOS)
         if: runner.os == 'macOS'
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/libusb-install/lib/pkgconfig
         run: |
-          # macOS has no -static linker flag — handled instead by the
-          # rm-dylib step above that leaves only .a archives in each
-          # brew prefix. Bare -l<lib> then resolves naturally to .a,
-          # but the linker has to know to search /opt/homebrew/lib
-          # in the first place (not on its default search path on
-          # Apple Silicon), hence the extra -L below. -L for our
-          # libdvbcsa scratch prefix and openssl@3 (keg-only — its
-          # lib dir isn't symlinked into /opt/homebrew/lib; libsrt.a
-          # has transitive openssl symbol references). DVBCA/LINUXDVB/
-          # NETCVCLIENT are off on Apple (force-disabled by CMakeLists).
+          prefix="$GITHUB_WORKSPACE/macos-deps"
           cmake -B build \
             -DUSERSPACE_DVB=ON \
             -DDVB_LIBUSB_SOURCE_DIR="$PWD/dvb-libusb" \
+            -DDVB_LIBUSB_PREFER_LIBUSB_STATIC=ON \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DLINUXDVB=OFF -DNETCVCLIENT=OFF \
             -DDVBCSA=ON -DSRT=ON \
             -DHDHOMERUN=ON -DNEWCAMD=ON \
-            -DSRT_INCLUDE_DIR="$(brew --prefix srt)/include" \
-            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/libdvbcsa-install;$(brew --prefix srt);$(brew --prefix openssl@3)" \
-            -DCMAKE_C_FLAGS="-I$GITHUB_WORKSPACE/libdvbcsa-install/include" \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/libdvbcsa-install;$prefix" \
+            -DCRYPTO_LIBRARY="$prefix/lib/libcrypto.a" \
+            -DOPENSSL_INCLUDE_DIR="$prefix/include" \
+            -DSRT_LIBRARY="$prefix/lib/libsrt.a" \
+            -DSRT_INCLUDE_DIR="$prefix/include" \
             -DCMAKE_CXX_FLAGS="-I$GITHUB_WORKSPACE/libdvbcsa-install/include" \
-            -DCMAKE_EXE_LINKER_FLAGS="-L$GITHUB_WORKSPACE/libdvbcsa-install/lib -L$(brew --prefix)/lib -L$(brew --prefix openssl@3)/lib -lssl -lcrypto"
+            -DCMAKE_EXE_LINKER_FLAGS="$prefix/lib/libssl.a"
 
       - name: Build minisatip
         run: |
@@ -218,6 +216,12 @@ jobs:
       - name: Verify binary
         run: |
           file build/minisatip
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L build/minisatip | awk '
+              NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; failed = 1 }
+              END { exit failed }
+            '
+          fi
           ./build/minisatip --version || true
 
       - name: Package
