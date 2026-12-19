@@ -27,6 +27,9 @@
 #include "socketworks.h"
 
 #include <arpa/inet.h>
+#include <atomic>
+#include <charconv>
+#include <climits>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -61,126 +64,133 @@
 
 char pn[256];
 
-int split(char **rv, char *s, int lrv, char sep) {
-    int i = 0, j = 0;
-
-    if (!s)
-        return 0;
-    for (i = 0; s[i] && s[i] == sep && s[i] < 32; i++)
-        ;
-
-    rv[j++] = &s[i];
-    //      LOG("start %d %d\n",i,j);
-    while (j < lrv - 1) {
-        if (s[i] == 0 || s[i + 1] == 0)
+std::vector<std::string_view> split(std::string_view s, char sep) {
+    std::vector<std::string_view> result;
+    size_t start = 0;
+    while (start < s.size()) {
+        // Skip leading separators or control characters/spaces (matching legacy
+        // behavior)
+        while (start < s.size() &&
+               (s[start] == sep || static_cast<unsigned char>(s[start]) < 33)) {
+            start++;
+        }
+        if (start >= s.size())
             break;
-        if (s[i] == sep || s[i] < 33) {
-            s[i] = 0;
-            if (s[i + 1] != sep && s[i + 1] > 32)
-                rv[j++] = &s[i + 1];
-        } else if (s[i] < 14)
-            s[i] = 0;
-        //              LOG("i=%d j=%d %d %c \n",i,j,s[i],s[i]);
-        i++;
+
+        // Find end of token
+        size_t end = start;
+        while (end < s.size() && s[end] != sep &&
+               static_cast<unsigned char>(s[end]) >= 33) {
+            end++;
+        }
+
+        result.push_back(s.substr(start, end - start));
+        start = end;
     }
-    if (s[i] == sep)
-        s[i] = 0;
-    rv[j] = NULL;
-    return j;
+    return result;
 }
 
-char *strip(char *s) // strip spaces from the front of a string
+std::string_view
+strip(std::string_view s) // strip spaces from the front of a string
 {
-    if (s < (char *)1000)
-        return NULL;
-
-    while (*s && *s == ' ')
-        s++;
-    return s;
+    auto pos = s.find_first_not_of(" \t\r\n\v\f");
+    if (pos == std::string_view::npos)
+        return "";
+    return s.substr(pos);
 }
 
-int map_intd(char *s, char **v, int dv) {
-    int i, n = dv;
-
-    if (s == NULL) {
-        LOG_AND_RETURN(dv, "map_intd: s=>NULL, v=%p, %s %s", v,
-                       v ? v[0] : "NULL", v ? v[1] : "NULL");
-    }
-
+int parse_int(std::string_view s, int dv) {
     s = strip(s);
 
-    if (!*s)
-        LOG_AND_RETURN(dv, "map_intd: s is empty");
-
-    if (v == NULL) {
-        if (s[0] != '+' && s[0] != '-' && (s[0] < '0' || s[0] > '9'))
-            LOG_AND_RETURN(dv, "map_intd: s not a number: %s, v=%p, %s %s", s,
-                           v, v ? v[0] : "NULL", v ? v[1] : "NULL");
-        return atoi(s);
+    if (s.empty()) {
+        return dv;
     }
-    for (i = 0; v[i]; i++)
-        if (!strncasecmp(s, v[i], strlen(v[i])))
-            n = i;
-    return n;
+
+    if (s[0] != '+' && s[0] != '-' && (s[0] < '0' || s[0] > '9')) {
+        return dv;
+    }
+    if (s[0] == '+') {
+        s.remove_prefix(1);
+        if (s.empty()) {
+            return dv;
+        }
+    }
+    int val = 0;
+    auto result = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (result.ec == std::errc{}) {
+        return val;
+    }
+    return dv;
 }
 
-int check_strs(char *s, char **v, int dv) {
+int check_strs(std::string_view s, const char *const v[], int dv) {
     int i, n = dv;
 
-    if (s == NULL) {
-        LOG_AND_RETURN(dv, "check_strs: s=>NULL, v=%p, %s %s", v,
-                       v ? v[0] : "NULL", v ? v[1] : "NULL");
-    }
-    if (v == NULL) {
+    if (v == nullptr) {
         LOG_AND_RETURN(dv, "check_strs: v is empty");
     }
 
     s = strip(s);
 
-    if (!*s)
+    if (s.empty())
         LOG_AND_RETURN(dv, "check_strs: s is empty");
 
-    for (i = 0; v[i]; i++)
-        if (strncasecmp(s, v[i], strlen(s)) == 0)
+    for (i = 0; v[i]; i++) {
+        if (starts_with_case_insensitive(v[i], s))
             n = i;
+    }
     return n;
 }
 
-char *header_parameter(char **arg,
-                       int i) // get the value of a header parameter
+std::string_view
+header_parameter(const std::vector<std::string_view> &arg,
+                 size_t i) // get the value of a header parameter
 {
-    int len = strlen(arg[i]);
-    char *result;
+    if (i >= arg.size())
+        return "";
 
-    if (arg[i][len - 1] == ':') {
-        return arg[i + 1];
+    std::string_view current = arg[i];
+    if (current.empty())
+        return "";
+
+    if (current.back() == ':') {
+        if (i + 1 < arg.size())
+            return arg[i + 1];
+        return "";
     }
 
-    result = strchr(arg[i], ':');
-    if (result)
-        return result + 1;
+    size_t colon_pos = current.find(':');
+    if (colon_pos != std::string_view::npos) {
+        return current.substr(colon_pos + 1);
+    }
 
-    if (strcmp(arg[i + 1], ":") == 0)
-        return arg[i + 2];
-    return NULL;
+    if (i + 1 < arg.size() && arg[i + 1] == ":") {
+        if (i + 2 < arg.size())
+            return arg[i + 2];
+    }
+
+    return "";
 }
 
-int map_float(char *s, int mul) {
+int parse_float(std::string_view s, int mul) {
     float f;
     int r;
 
-    if (s == NULL)
-        LOG_AND_RETURN(0, "map_float: s=>NULL, mul=%d", mul);
-    if (s[0] != '+' && s[0] != '-' && (s[0] < '0' || s[0] > '9'))
-        LOG_AND_RETURN(0, "map_float: s not a number: %s, mul=%d", s, mul);
+    if (s.empty())
+        LOG_AND_RETURN(0, "parse_float: s is empty, mul=%d", mul);
+    if (s[0] != '+' && s[0] != '-' && (s[0] < '0' || s[0] > '9')) {
+        LOG_AND_RETURN(0, "parse_float: s not a number: %.*s, mul=%d",
+                       (int)s.size(), s.data(), mul);
+    }
 
-    f = atof(s);
-    r = (int)(f * mul);
+    f = static_cast<float>(atof(std::string(s).c_str()));
+    double d = (double)f * mul;
+    if (!(d >= INT_MIN && d <= INT_MAX))
+        return 0;
+    r = (int)d;
     //      LOG("atof returned %.1f, mul = %d, result=%d",f,mul,r);
     return r;
 }
-
-int map_int(char *s, char **v) { return map_intd(s, v, 0); }
 
 void posix_signal_handler(int sig, siginfo_t *siginfo, ucontext_t *ctx);
 void set_signal_handler(char *argv0) {
@@ -236,9 +246,10 @@ void print_trace(void) {
 #endif
 }
 
-extern int run_loop;
+extern std::atomic<int> run_loop;
 
-void posix_signal_handler(int sig, siginfo_t *siginfo, ucontext_t *ctx) {
+void posix_signal_handler(int sig, siginfo_t *siginfo,
+                          [[maybe_unused]] ucontext_t *ctx) {
     uint64_t sp = 0, ip = 0;
 
     if (sig == SIGINT || sig == SIGTERM) {
@@ -263,7 +274,8 @@ void posix_signal_handler(int sig, siginfo_t *siginfo, ucontext_t *ctx) {
 
 int /* Returns 0 on success, -1 on error */
 becomeDaemon() {
-    int maxfd, fd, fdi, fdo, pid = -1;
+    long maxfd;
+    int fd, fdi, fdo, pid = -1;
     __attribute__((unused)) int rv;
     struct stat sb;
     FILE *f;
@@ -352,25 +364,18 @@ becomeDaemon() {
 char *get_current_timestamp(void) {
     static char date_str[200];
     time_t date;
-    struct tm *t;
+    struct tm tm_buf, *t;
     const char *day[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     const char *month[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     time(&date);
-    t = gmtime(&date);
+    t = gmtime_r(&date, &tm_buf); // gmtime() shares one buffer with logging
     if (!t)
         return (char *)"Fri, Sat Jan 1 00:00:20 2000 GMT";
     snprintf(date_str, sizeof(date_str), "%s, %s %d %02d:%02d:%02d %d GMT",
              day[t->tm_wday], month[t->tm_mon], t->tm_mday, t->tm_hour,
              t->tm_min, t->tm_sec, t->tm_year + 1900);
     return date_str;
-}
-
-int endswith(char *src, char *with) {
-    uint32_t lw = strlen(with);
-    if (strlen(src) > lw && !strcmp(src + strlen(src) - lw, with))
-        return 1;
-    return 0;
 }
 
 // replace $VAR$ with it's value and write the output to the socket
@@ -380,7 +385,7 @@ void process_file(void *sock, char *s, int len, char *ctype) {
     uint32_t io = 0;
     sockets *so = (sockets *)sock;
     __attribute__((unused)) int rv;
-    LOG("processing_file %p len %d:", s, len);
+    LOG("processing_file %p len %d:", static_cast<void *>(s), len);
     for (i = 0; i < len; i++) {
         lv = 0;
         if (s[i] == '$')
@@ -388,8 +393,9 @@ void process_file(void *sock, char *s, int len, char *ctype) {
         if (lv == 0) {
             outp[io++] = s[i];
         } else {
-            le = var_eval(s + i, lv, outp + io, sizeof(outp) - io - 10);
-            io += le;
+            le = var_eval(s + i, lv, outp + io,
+                          static_cast<int>(sizeof(outp) - io - 10));
+            io += static_cast<uint32_t>(le);
             i += lv;
         }
         if (io > sizeof(outp) - 100) {
@@ -418,16 +424,17 @@ void process_file(void *sock, char *s, int len, char *ctype) {
     }
 }
 
-char *readfile(char *fn, char *ctype, int *len) {
+char *readfile(std::string_view fn, char *ctype, int *len) {
     char ffn[256];
     char *mem;
     struct stat sb;
     int fd, nl = 0;
     *len = 0;
 
-    if (strstr(fn, ".."))
+    if (fn.contains(".."))
         return 0;
-    snprintf(ffn, sizeof(ffn), "%s/%s", opts.document_root, fn);
+    snprintf(ffn, sizeof(ffn), "%s/%.*s", opts.document_root, (int)fn.size(),
+             fn.data());
     ffn[sizeof(ffn) - 1] = 0;
 #ifdef O_LARGEFILE
     if ((fd = open(ffn, O_RDONLY | O_LARGEFILE)) < 0)
@@ -441,39 +448,45 @@ char *readfile(char *fn, char *ctype, int *len) {
         close(fd);
         return NULL;
     }
-    nl = sb.st_size;
-    mem = (char *)mmap(0, nl, PROT_READ, MAP_SHARED, fd, 0);
+    nl = static_cast<int>(sb.st_size);
+    mem =
+        (char *)mmap(0, static_cast<size_t>(nl), PROT_READ, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED) {
         close(fd);
         LOG_AND_RETURN(NULL, "mmap failed for file %s", ffn);
     }
     close(fd);
-    LOG("opened %s fd %d at %p - %d bytes", ffn, fd, mem, nl);
+    LOG("opened %s fd %d at %p - %d bytes", ffn, fd, static_cast<void *>(mem),
+        nl);
 
     *len = nl;
     if (ctype) {
         ctype[0] = 0;
-        if (endswith(fn, (char *)"png"))
+        std::string_view fn_sv(fn);
+        if (fn_sv.ends_with("png"))
             strcpy(ctype, "Cache-Control: max-age=3600\r\nContent-type: "
                           "image/png\r\nConnection: close");
-        else if (endswith(fn, (char *)"jpg") || endswith(fn, (char *)"jpeg"))
+        else if (fn_sv.ends_with("ico"))
+            strcpy(ctype, "Cache-Control: max-age=3600\r\nContent-type: "
+                          "image/x-icon\r\nConnection: close");
+        else if (fn_sv.ends_with("jpg") || fn_sv.ends_with("jpeg"))
             strcpy(ctype, "Cache-Control: max-age=3600\r\nContent-type: "
                           "image/jpeg\r\nConnection: close");
-        else if (endswith(fn, (char *)"css"))
+        else if (fn_sv.ends_with("css"))
             strcpy(ctype, "Cache-Control: max-age=3600\r\nContent-type: "
                           "text/css\r\nConnection: close");
-        else if (endswith(fn, (char *)"js"))
+        else if (fn_sv.ends_with("js"))
             strcpy(ctype, "Cache-Control: max-age=3600\r\nContent-type: "
                           "text/javascript\r\nConnection: close");
-        else if (endswith(fn, (char *)"htm") || endswith(fn, (char *)"html"))
+        else if (fn_sv.ends_with("htm") || fn_sv.ends_with("html"))
             strcpy(ctype, "Cache-Control: max-age=3600\r\nContent-type: "
                           "text/html; charset=utf-8\r\nConnection: close");
-        else if (endswith(fn, (char *)"xml"))
+        else if (fn_sv.ends_with("xml"))
             strcpy(ctype, "Cache-Control: no-cache\r\nContent-type: text/xml");
-        else if (endswith(fn, (char *)"json"))
+        else if (fn_sv.ends_with("json"))
             strcpy(ctype, "Cache-Control: no-cache\r\nContent-type: "
                           "application/json; charset=utf-8");
-        else if (endswith(fn, (char *)"m3u"))
+        else if (fn_sv.ends_with("m3u"))
             strcpy(ctype,
                    "Cache-Control: no-cache\r\nContent-type: video/x-mpegurl");
         else
@@ -483,7 +496,9 @@ char *readfile(char *fn, char *ctype, int *len) {
     return mem;
 }
 
-int closefile(char *mem, int len) { return munmap((void *)mem, len); }
+int closefile(char *mem, int len) {
+    return munmap((void *)mem, static_cast<size_t>(len));
+}
 
 pthread_t get_tid() { return pthread_self(); }
 
@@ -497,7 +512,7 @@ pthread_t start_new_thread(char *name) {
     return tid;
 }
 
-void set_thread_prio(pthread_t tid, int prio) {
+void set_thread_prio(int prio) {
     int rv;
     struct sched_param param;
     memset(&param, 0, sizeof(struct sched_param));
@@ -505,24 +520,6 @@ void set_thread_prio(pthread_t tid, int prio) {
     if ((rv = pthread_setschedparam(pthread_self(), SCHED_RR, &param)))
         LOG("pthread_setschedparam failed with error %d", rv);
     return;
-}
-
-struct struct_array {
-    char enabled;
-};
-
-// Find the first free slot in the array and return the index or -1 if no free
-// element found it requires first element to be "char enabled" to test if the
-// element is free does not handle the locking which should be handled by the
-// caller
-int find_new_id(void **arr, int count) {
-    int i;
-    struct struct_array **sa = (struct struct_array **)arr;
-    for (i = 0; i < count; i++)
-        if (!sa[i] || !sa[i]->enabled) {
-            return i;
-        }
-    return -1;
 }
 
 pthread_t join_th[100];
@@ -540,7 +537,7 @@ void add_join_thread(pthread_t t) {
     LOG("%s: pthread %lx", __FUNCTION__, t);
 }
 
-void join_thread() {
+void join_exited_threads() {
     int i, rv;
     std::lock_guard<SMutex> lock(join_lock);
     //	LOG("starting %s", __FUNCTION__);
@@ -553,17 +550,36 @@ void join_thread() {
     join_pos = 0;
 }
 
+void join_thread() {
+    int i, running = 0;
+
+    // Wait until every worker cleared enabled (registered for joining) before
+    // joining, or main() returns while they still use globals (UAF).
+    do {
+        running = 0;
+        for (i = 0; i < MAX_THREAD_INFO; i++)
+            if (thread_info[i].enabled) {
+                running = 1;
+                break;
+            }
+        if (running)
+            sleep_msec(10);
+    } while (running);
+
+    join_exited_threads();
+}
+
 int init_utils(char *arg0) {
     set_signal_handler(arg0);
     return 0;
 }
 
-void _hexdump(const char *desc, void *addr, int len) {
+void _hexdump(const char *desc, void *addr, ptrdiff_t len) {
     // Each character needs roughly 5 bytes to print. Worst case scenario is
     // that one character ends up on a new line, requiring 74 bytes to print.
-    int i, pos = 0, bl = (len * 5) + 74;
+    int i, pos = 0;
+    ptrdiff_t bl = (len * 5) + 74;
     char buff[17];
-    char buf[bl];
     unsigned char *pc = (unsigned char *)addr;
 
     if (len == 0) {
@@ -571,10 +587,11 @@ void _hexdump(const char *desc, void *addr, int len) {
         return;
     }
     if (len < 0) {
-        LOG("%s: NEGATIVE LENGTH: %i\n", desc, len);
+        LOG("%s: NEGATIVE LENGTH: %td\n", desc, len);
         return;
     }
-    memset(buf, 0, bl - 1);
+    std::vector<char> out(static_cast<size_t>(bl));
+    char *buf = out.data();
     // Process every byte in the data.
     for (i = 0; i < len; i++) {
         // Multiple of 16 means new line (with line offset).
@@ -595,7 +612,7 @@ void _hexdump(const char *desc, void *addr, int len) {
         if ((pc[i] < 0x20) || (pc[i] > 0x7e))
             buff[i % 16] = '.';
         else
-            buff[i % 16] = pc[i];
+            buff[i % 16] = static_cast<char>(pc[i]);
         buff[(i % 16) + 1] = '\0';
     }
 
@@ -658,7 +675,7 @@ static uint32_t crc_tab[256] = {
     0x933eb0bb, 0x97ffad0c, 0xafb010b1, 0xab710d06, 0xa6322bdf, 0xa2f33668,
     0xbcb4666d, 0xb8757bda, 0xb5365d03, 0xb1f740b4};
 
-uint32_t crc_32(const uint8_t *data, int datalen) {
+uint32_t crc_32(const uint8_t *data, ptrdiff_t datalen) {
     uint32_t crc = 0xFFFFFFFF;
     if (datalen < 0)
         return crc;
@@ -700,19 +717,18 @@ int buffer_to_ts(uint8_t *dest, int dstsize, uint8_t *src, int srclen,
                            "%d, srclen %d",
                            pid, len, dstsize, srclen)
         b = dest + len;
-        *cc = ((*cc) + 1) % 16;
+        *cc = static_cast<int16_t>(((*cc) + 1) % 16);
         b[0] = 0x47;
-        b[1] = pid >> 8;
+        copy16(b, 1, pid);
         if (pos == 0)
             b[1] |= 0x40;
-        b[2] = pid & 0xFF;
-        b[3] = 0x10 | *cc;
+        b[3] = static_cast<uint8_t>(0x10 | *cc);
         left = srclen > 184 ? 184 : srclen;
-        memcpy(b + 4, src + pos, left);
+        memcpy(b + 4, src + pos, static_cast<size_t>(left));
         pos += left;
         srclen -= left;
         if (left < 184)
-            memset(b + left + 4, -1, 184 - left);
+            memset(b + left + 4, -1, static_cast<size_t>(184 - left));
         if (opts.debug & DEFAULT_LOG) {
             LOG("pid %d, left -> %d, len %d, cc %d", pid, left, len, *cc);
             hexdump("packet -> ", b, 188);
@@ -753,7 +769,7 @@ int mkdir_recursive(const char *path) {
 }
 
 // https://trac.streamboard.tv/oscam/browser/trunk/oscam-time.c#L172
-void sleep_msec(uint32_t msec) {
+void sleep_msec(int msec) {
     // does not interfere with signals like sleep and usleep do
     struct timespec req_ts;
     req_ts.tv_sec = msec / 1000;
@@ -785,7 +801,7 @@ int get_random(unsigned char *dest, int len) {
         return -1;
     }
 
-    if (read(fd, dest, len) != len) {
+    if (read(fd, dest, static_cast<size_t>(len)) != len) {
         LOG("cannot read from %s", urnd);
         close(fd);
         return -2;
@@ -804,9 +820,11 @@ uint32_t get_random_uint32() {
     return out;
 }
 
-void _strncpy(char *a, char *b, int n) {
-    strncpy(a, b, n);
-    a[n - 1] = 0;
+void _strncpy(char *dst, const char *src, int n) {
+    if (n <= 0)
+        return;
+    if (!memccpy(dst, src, 0, static_cast<size_t>(n - 1)))
+        dst[n - 1] = 0;
 }
 
 /**
@@ -838,7 +856,7 @@ int is_rtsp_http_header(char *buf, int len, const char *start[], int lstart) {
     // When RTP/TCP is used on SAT>IP adapters, responses are 4 bytes larger
     // than expected, so we just check that the specified content length fits
     // within the buffer, not that the length matches exactly.
-    int icl = map_intd(cl + 15, NULL, 0);
+    int icl = parse_int(cl + 15);
     if (nlnl + icl > buf + len)
         return 0;
 

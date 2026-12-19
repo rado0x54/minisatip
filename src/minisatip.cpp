@@ -32,6 +32,7 @@
 #include "hdhomerun.h"
 #endif
 
+#include "utils/dvb/dvb_support.h"
 #include "utils/ticks.h"
 #include "utils/uuid.h"
 
@@ -63,9 +64,7 @@
 #include "satipc.h"
 #endif
 
-#ifndef DISABLE_DVBCA
 #include "ca.h"
-#endif
 
 #ifndef DISABLE_NEWCAMD
 #include "newcamd.h"
@@ -81,7 +80,7 @@ struct struct_opts opts;
 
 #define DESC_XML "desc.xml"
 #define PID_NAME "/var/run/%s.pid"
-char version[] = VERSION;
+char app_version[] = VERSION;
 char app_name[] = "minisatip";
 char pid_file[50];
 char public_str[] = "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN";
@@ -148,6 +147,9 @@ int rtsp, http, si, si1, ssdp1;
 #define CLIENT_SEND_BUFFER_OPT (LONG_OPT_ONLY_START + 4)
 #define FIRMWARE_DIR_OPT (LONG_OPT_ONLY_START + 8)
 #define NEWCAMD_OPT (LONG_OPT_ONLY_START + 9)
+#define HW_DESCRAMBLER_OPT (LONG_OPT_ONLY_START + 5)
+#define SDT_CHARSET_OPT (LONG_OPT_ONLY_START + 6)
+#define ENIGMA_DDCI_OPT (LONG_OPT_ONLY_START + 7)
 
 static const struct option long_options[] = {
     {"adapters", required_argument, NULL, ADAPTERS_OPT},
@@ -187,6 +189,7 @@ static const struct option long_options[] = {
     {"playlist", required_argument, NULL, PLAYLIST_OPT},
     {"remote-rtp", required_argument, NULL, RRTP_OPT},
     {"rtsp-port", required_argument, NULL, RTSPPORT_OPT},
+    {"sdt-charset", required_argument, NULL, SDT_CHARSET_OPT},
     {"syslog", no_argument, NULL, SYSLOG_OPT},
     {"slave", required_argument, NULL, SLAVE_OPT},
     {"threshold", required_argument, NULL, THRESHOLD_OPT},
@@ -223,6 +226,8 @@ static const struct option long_options[] = {
 #ifndef DISABLE_USERSPACE_DVB
     {"firmware-dir", required_argument, NULL, FIRMWARE_DIR_OPT},
 #endif
+    {"hw-descrambler", no_argument, NULL, HW_DESCRAMBLER_OPT},
+    {"enigma-ddci", no_argument, NULL, ENIGMA_DDCI_OPT},
 
     {0, 0, 0, 0}};
 
@@ -294,16 +299,27 @@ void print_version(int use_log, int print_built_info) {
     int i;
     memset(buf, 0, sizeof(buf));
     sprintf(buf, "%s version %s, compiled on %s %s, with s2api version: %04X",
-            app_name, version, __DATE__, __TIME__, LOGDVBAPIVERSION);
+            app_name, app_version, __DATE__, __TIME__, LOGDVBAPIVERSION);
     if (!use_log)
         puts(buf);
     else
-        LOG0(buf);
+        LOG0("%s", buf);
 
     if (print_built_info) {
         for (i = 0; built_info[i]; i++)
             LOG("%s", built_info[i]);
     }
+}
+
+// Bit mask for a -l/-v module name ("all" = every module), 0 if unknown
+unsigned int log_module_mask(std::string_view name) {
+    unsigned int all = 0;
+    for (int i = 0; loglevels[i]; i++) {
+        if (name == loglevels[i])
+            return 1u << i;
+        all |= 1u << i;
+    }
+    return name == "all" ? all : 0;
 }
 
 void usage() {
@@ -349,6 +365,9 @@ Help\n\
 	- The default value is 0, corresponding to use the kernel default value\n\
 	* eg: --satip-receive-buffer  100 - to set the socket buffer to 100KB\n\
 	* eg: --satip-receive-buffer 1024 - to set the socket buffer to 1MB\n\
+\n\
+* --sdt-charset auto|latin1 : decode SDT channel names as ISO-8859-1 (latin1) instead of auto-detecting the DVB charset \n\
+	- use latin1 when the provider sends raw Latin-1 bytes without a charset prefix (mangled names, see #1477). Default: auto \n\
 \n\
 * -z --cache-dir dir : set the app cache directory to dir. The directory will be created if it doesn't exist. \n\
 	* defaults to /var/cache/minisatip (/var/lib/minisatip on Enigma) \n\
@@ -563,9 +582,9 @@ Help\n\
 	* 2 - use dvrX device and additionally capture PSI data from demuxX device \n\
 	* 3 - use demuxX device and additionally capture PSI data from demuxX device \n\
 * -V --bind address: address for listening (RTSP + SSDP) \n\
-* -U --bind-http address: address for listening (HTTP)\n\
+* -U --bind-http address: address for listening (HTTP, defaults to --bind)\n\
 * -J --bind-dev device: device name for binding (all services)\n\
-        * beware that only works with 1 device. loopback may not work!\n\
+        * one device only (IPv4); cannot be combined with --bind/--bind-http\n\
 \n\
 * -A --virtual-diseqc mapping_string: absolute source mapping for virtual diseqc mode\n\
 \t* The format is: SRC1[-END1]:AD1:DISEQC1[,SRC2:INP2:DISEQC2]\n\
@@ -581,6 +600,10 @@ Help\n\
 \n\
 * -9 --disable-pmt-scan: Disables scanning PMTs and only reads the PMTs that are requested by the client\n\
 \t* Provides more reliable decrypting for channels included in multiple providers\n\
+\n\
+* --hw-descrambler: Enable hardware descrambler (Enigma2 CA ioctl). Disabled by default\n\
+\n\
+* --enigma-ddci: Enable the enigma DVR loopback on any model. Disabled by default\n\
 \n"
 #ifndef DISABLE_USERSPACE_DVB
         "\
@@ -601,7 +624,7 @@ Help\n\
 \n\
 * -c --ca-channels adapter_list:maximum_number_of_channels_supported: Specify the number of channels supported by the CAM and override the CAIDs\n\
 \t* The format is: ADAPTER1:[*]MAX_CHANNELS[-CAID1[-CAID2]...,ADAPTER2:MAX_CHANNELS[-CAID3[-CAID4]...] \n\
-\t\t * before the MAX_CHANNELS enable 2 PMTs inside of the same CAPMT to double the number of decrypted channels\n\
+\t\t * before the MAX_CHANNELS enable 2 PMTs inside of the same CAPMT to double the number of decrypted channels, ** packs 3 PMTs\n\
 			* eg : 0:*1-100\n\
 The DDCI adapters 0 will support maximum of 1 CAPMT (2 channels because of *) and will use CAID1. If CAID is not specified it will use CAMs CAIDs\n\
 Official CAMs support 1 or 2 channels, with this option this is extended to 2 or 4\n\
@@ -614,9 +637,9 @@ By default every CAM supports 1 channels\n\
     exit(1);
 }
 
-char *get_command_line_string(int argc, char *argv[]) {
+char *get_command_line_string(int argc, const char *const argv[]) {
     int i;
-    size_t len = argc;
+    size_t len = static_cast<size_t>(argc);
 
     for (i = 0; i < argc; i++) {
         len += strlen(argv[i]) + 1;
@@ -634,13 +657,13 @@ char *get_command_line_string(int argc, char *argv[]) {
     return dest;
 }
 
-void get_short_opts(char *short_opts, const struct option *long_options) {
+void get_short_opts(char *short_opts, const struct option *long_opts) {
     int i = 0;
-    while (long_options[i].name) {
-        *short_opts++ = long_options[i].val;
-        if (long_options[i].has_arg == required_argument)
+    while (long_opts[i].name) {
+        *short_opts++ = static_cast<char>(long_opts[i].val);
+        if (long_opts[i].has_arg == required_argument)
             *short_opts++ = ':';
-        else if (long_options[i].has_arg == optional_argument) {
+        else if (long_opts[i].has_arg == optional_argument) {
             *short_opts++ = ':';
             *short_opts++ = ':';
         }
@@ -714,6 +737,14 @@ static char *resolve_playlist_to_fs(const char *playlist_arg,
     return real_candidate;
 }
 #endif
+
+// The asctime() layout plus a space, without asctime()'s shared buffer
+static void format_date(char *buf, size_t len, time_t t) {
+    struct tm tm_buf;
+    if (!localtime_r(&t, &tm_buf) ||
+        !strftime(buf, len, "%a %b %e %T %Y ", &tm_buf))
+        buf[0] = '\0';
+}
 
 void set_options(int argc, char *argv[]) {
     int opt;
@@ -846,6 +877,8 @@ void set_options(int argc, char *argv[]) {
         }
 
         case BIND_DEV_OPT: {
+            if (validate_bind_dev(optarg))
+                FAIL("Invalid --bind-dev value");
             opts.bind_dev = optarg;
             break;
         }
@@ -854,29 +887,28 @@ void set_options(int argc, char *argv[]) {
         case LOG_OPT: {
             is_log = 1;
             if (strstr(optarg, "all")) {
-                opts.log = 0xFFFF;
+                unsigned int all = log_module_mask("all");
+                if (opt == DEBUG_OPT)
+                    opts.debug |= all;
+                opts.log |= all;
                 break;
             }
-            char buf[200];
-            char *arg[50];
-            int i;
-            memset(buf, 0, sizeof(buf));
-            safe_strncpy(buf, optarg);
-            int la = split(arg, buf, ARRAY_SIZE(arg), ',');
-            for (i = 0; i < la; i++) {
-                int level = check_strs(arg[i], loglevels, -1);
+            auto arg = split(optarg, ',');
+            for (const auto &level_sv : arg) {
+                int level = check_strs(level_sv, loglevels, -1);
                 if (level == -1) {
-                    if (!strcmp(arg[i], "-l")) {
+                    if (level_sv == "-l") {
                         LOG("The LOG option has changed, please run "
                             "./minisatip -h");
                         level = 1;
                     } else {
-                        LOG("module %s not recognised", arg[i]);
+                        LOG("module %.*s not recognised", (int)level_sv.size(),
+                            level_sv.data());
                         continue;
                     }
                 }
 
-                int log = (1 << level);
+                unsigned int log = 1u << level;
                 if (opt == DEBUG_OPT)
                     opts.debug |= log;
                 opts.log |= log;
@@ -927,13 +959,19 @@ void set_options(int argc, char *argv[]) {
                 opts.adapter_buffer = MAX_UDP_PACKET_SIZE;
             if (opts.dvr_buffer == 0)
                 opts.dvr_buffer = DVR_BUFFER;
+            adapter_resize_buffers();
 
             break;
         }
 
         case APPBUFFER_OPT: {
             int val = atoi(optarg);
-            opts.max_sbuf = val;
+            // the FIFO size in bytes must fit an int
+            if (val > 0 && val < 2048)
+                opts.max_sbuf = val;
+            else
+                LOG("-B %s: not 1 to 2047 MB, keeping %d MB", optarg,
+                    opts.max_sbuf);
             break;
         }
 
@@ -1051,7 +1089,9 @@ void set_options(int argc, char *argv[]) {
 #ifdef DISABLE_DVBAPI
             LOG("%s was not compiled with DVBAPI support, please install "
                 "libdvbcsa "
-                "(libdvbcsa-dev in Ubuntu) and change the Makefile",
+                "(libdvbcsa-dev in Ubuntu, or "
+                "https://github.com/oe-mirrors/libdvbcsa for ICAM support) "
+                "and change the Makefile",
                 app_name);
             exit(0);
 #else
@@ -1139,19 +1179,19 @@ void set_options(int argc, char *argv[]) {
             if (sep1 != NULL) {
                 *sep1 = 0;
                 opts.netcv_if = optarg;
-                opts.netcv_count = map_int(sep1 + 1, NULL);
+                opts.netcv_count = parse_int(sep1 + 1);
                 break;
             }
 
             // default interface is vlan4 as it is used on the REEL
             opts.netcv_if = (char *)"vlan4";
-            opts.netcv_count = map_int(optarg, NULL);
+            opts.netcv_count = parse_int(optarg);
 #endif
             break;
         }
 
         case PRIORITY_OPT:
-            opts.th_priority = map_int(optarg, NULL);
+            opts.th_priority = parse_int(optarg);
             break;
 
         case DOCUMENTROOT_OPT:
@@ -1211,6 +1251,24 @@ void set_options(int argc, char *argv[]) {
             opts.firmware_dir = optarg;
             break;
 #endif
+        case HW_DESCRAMBLER_OPT:
+            opts.hw_descrambler = 1;
+            break;
+
+        case ENIGMA_DDCI_OPT:
+            opts.enigma_ddci = 1;
+            break;
+
+        case SDT_CHARSET_OPT: {
+            int cs = parse_sdt_charset_opt(optarg);
+            if (cs < 0) {
+                LOG("Invalid --sdt-charset value, expected auto or latin1");
+                usage();
+                exit(1);
+            }
+            opts.sdt_charset = cs;
+            break;
+        }
         }
     }
 
@@ -1233,6 +1291,11 @@ void set_options(int argc, char *argv[]) {
     }
 #endif
 
+    dvb_set_charset_override(opts.sdt_charset);
+
+    if (resolve_bind_opts())
+        FAIL("Invalid bind configuration");
+
     if (!opts.bind)
         lip = getlocalip();
     else
@@ -1240,31 +1303,29 @@ void set_options(int argc, char *argv[]) {
 
     if (!opts.http_host) {
         opts.http_host = (char *)malloc(MAX_HOST);
-        sprintf(opts.http_host, "%s:%u", lip, opts.http_port);
+        snprintf(opts.http_host, MAX_HOST, "%s:%d", lip, opts.http_port);
     }
 
     opts.rtsp_host = (char *)malloc(MAX_HOST);
-    sprintf(opts.rtsp_host, "%s:%d", lip, opts.rtsp_port);
+    snprintf(opts.rtsp_host, MAX_HOST, "%s:%d", lip, opts.rtsp_port);
 
-    LOG("Listening configuration RTSP:%s (bind address: %s), HTTP:%s (bind "
-        "address: %s)",
+    LOG("Listening configuration RTSP:%s (bind address: %s, bind device: "
+        "%s), HTTP:%s (bind address: %s, bind device: %s)",
         opts.rtsp_host ? opts.rtsp_host : "(null)",
         opts.bind ? opts.bind : "(null)",
+        opts.bind_dev ? opts.bind_dev : "(null)",
         opts.http_host ? opts.http_host : "(null)",
         opts.bind_http ? opts.bind_http
         : opts.bind    ? opts.bind
-                       : "(null)");
+                       : "(null)",
+        opts.bind_dev ? opts.bind_dev : "(null)");
 
     opts.datetime_compile = (char *)malloc(64);
     sprintf(opts.datetime_compile, "%s | %s", __DATE__, __TIME__);
 
     time(&opts.start_time);
-    struct tm *info;
-    info = localtime(&opts.start_time);
     opts.datetime_start = (char *)malloc(32);
-    sprintf(opts.datetime_start, "%s ", asctime(info));
-    opts.datetime_start[24] = ' ';
-    opts.datetime_start[25] = '\0';
+    format_date(opts.datetime_start, 32, opts.start_time);
 
     opts.datetime_current = (char *)malloc(32);
     sprintf(opts.datetime_current, "%s", " ");
@@ -1285,9 +1346,10 @@ void set_options(int argc, char *argv[]) {
 #define RBUF 32000
 
 int read_rtsp(sockets *s) {
-    char *arg[50];
-    int cseq, la, i, rlen;
-    char *transport = NULL, *useragent = NULL;
+    if (!s->rlen) // nothing buffered (EOF), nothing to parse
+        return 0;
+    int cseq, rlen;
+    size_t i;
     int sess_id = 0;
     char buf[2000];
     char ra[50];
@@ -1304,15 +1366,15 @@ int read_rtsp(sockets *s) {
             s->id, s->sid, s->rlen, rtsp_len, s->buf[4], s->buf[5],
             (s->rlen == rtsp_len + 4) ? "complete" : "fragment");
         if (s->rlen >= rtsp_len + 4) { // we did not receive the entire packet
-            memmove(s->buf, s->buf + rtsp_len + 4, s->rlen - (rtsp_len + 4));
+            memmove(s->buf, s->buf + rtsp_len + 4,
+                    static_cast<size_t>(s->rlen - (rtsp_len + 4)));
             s->rlen -= rtsp_len + 4;
             if (s->rlen == 0)
                 return 0;
         } else { // handle the remaining data as next fragment
             rtsp_len -= s->rlen - 4;
             s->rlen = 4;
-            s->buf[2] = rtsp_len >> 8;
-            s->buf[3] = rtsp_len & 0xFF;
+            copy16(s->buf, 2, rtsp_len);
             return 0;
         }
     }
@@ -1333,7 +1395,7 @@ int read_rtsp(sockets *s) {
 
     rlen = s->rlen;
     s->rlen = 0;
-    bool log_buf = opts.log & DEFAULT_LOG == DEFAULT_LOG;
+    bool log_buf = (opts.log & DEFAULT_LOG) == DEFAULT_LOG;
 
     LOG("Read RTSP (sock %d, handle %d) [%s:%d] sid %d, len: %d %s%s", s->id,
         s->sock, get_sockaddr_host(s->sa, ra, sizeof(ra)),
@@ -1341,14 +1403,15 @@ int read_rtsp(sockets *s) {
         log_buf ? (const char *)s->buf : "");
 
     if ((s->type != TYPE_HTTP) &&
-        (strncasecmp((const char *)s->buf, "GET", 3) == 0)) {
+        starts_with_case_insensitive((const char *)s->buf, "GET")) {
         http_response(s, 404, NULL, NULL, 0, 0);
         return 0;
     }
 
-    la = split(arg, (char *)s->buf, ARRAY_SIZE(arg), ' ');
+    auto arg = split(std::string_view((char *)s->buf), ' ');
+
     cseq = 0;
-    if (la < 2)
+    if (arg.size() < 2)
         LOG_AND_RETURN(
             0,
             "Most likely not an RTSP packet sock_id: %d sid: %d rlen: "
@@ -1356,20 +1419,20 @@ int read_rtsp(sockets *s) {
             s->id, s->sid, rlen);
 
     if (s->sid < 0)
-        for (i = 0; i < la; i++)
-            if (strncasecmp("Session:", arg[i], 8) == 0) {
-                sess_id = map_int(header_parameter(arg, i), NULL);
+        for (i = 0; i < arg.size(); i++)
+            if (starts_with_case_insensitive(arg[i], "Session:")) {
+                sess_id = parse_int(header_parameter(arg, i));
                 s->sid = find_session_id(sess_id);
             }
 
-    if (strstr(arg[1], "freq") || strstr(arg[1], "pids")) {
+    if (arg[1].contains("freq") || arg[1].contains("pids")) {
         sid = (streams *)setup_stream(arg[1], s);
     }
 
     // setup empty stream, removing this breaks satip tests
-    if (!get_sid(s->sid) && ((strncasecmp(arg[0], "PLAY", 4) == 0) ||
-                             (strncasecmp(arg[0], "GET", 3) == 0) ||
-                             (strncasecmp(arg[0], "SETUP", 5) == 0)))
+    if (!get_sid(s->sid) && (starts_with_case_insensitive(arg[0], "PLAY") ||
+                             starts_with_case_insensitive(arg[0], "GET") ||
+                             starts_with_case_insensitive(arg[0], "SETUP")))
         sid = (streams *)setup_stream(arg[1], s);
 
     sid = get_sid(s->sid);
@@ -1382,50 +1445,78 @@ int read_rtsp(sockets *s) {
     if (sess_id)
         set_session_id(s->sid, sess_id);
 
-    for (i = 0; i < la; i++)
-        if (strncasecmp("CSeq:", arg[i], 5) == 0)
-            cseq = map_int(header_parameter(arg, i), NULL);
-        else if (strncasecmp("Transport:", arg[i], 10) == 0) {
-            transport = header_parameter(arg, i);
+    std::string_view useragent_sv;
+    std::string_view transport_sv;
+
+    for (i = 0; i < arg.size(); i++)
+        if (starts_with_case_insensitive(arg[i], "CSeq:"))
+            cseq = parse_int(header_parameter(arg, i));
+        else if (starts_with_case_insensitive(arg[i], "Transport:")) {
+            transport_sv = header_parameter(arg, i);
 
             if (-1 ==
-                decode_transport(s, transport, opts.rrtp, opts.start_rtp)) {
+                decode_transport(s, transport_sv, opts.rrtp, opts.start_rtp)) {
                 http_response(s, 400, NULL, NULL, cseq, 0);
                 return 0;
             }
-        } else if (strstr(arg[i], "LIVE555")) {
+        } else if (arg[i].contains("LIVE555")) {
             if (sid)
                 sid->timeout = 0;
-        } else if (strstr(arg[i], "Lavf")) {
+        } else if (arg[i].contains("Lavf")) {
             if (sid)
                 sid->timeout = 0;
-        } else if (strncasecmp("User-Agent:", arg[i], 11) == 0)
-            useragent = header_parameter(arg, i);
-        else if (!useragent && strncasecmp("Server:", arg[i], 7) == 0)
-            useragent = header_parameter(arg, i);
+        } else if (starts_with_case_insensitive(arg[i], "User-Agent:")) {
+            useragent_sv = header_parameter(arg, i);
+        } else if (useragent_sv.empty() &&
+                   starts_with_case_insensitive(arg[i], "Server:")) {
+            useragent_sv = header_parameter(arg, i);
+        }
 
-    if ((strncasecmp(arg[0], "PLAY", 4) == 0) ||
-        (strncasecmp(arg[0], "GET", 3) == 0) ||
-        (strncasecmp(arg[0], "SETUP", 5) == 0)) {
-        char ra[100];
+    if (starts_with_case_insensitive(arg[0], "PLAY") ||
+        starts_with_case_insensitive(arg[0], "GET") ||
+        starts_with_case_insensitive(arg[0], "SETUP")) {
+        char destination[100];
         int rv;
 
         if (!(sid = get_sid(s->sid))) {
-            http_response(s, 454, NULL, NULL, cseq, 0);
+            // A Session header that matched nothing is 454 even when full.
+            if (s->sid < 0 && !sess_id && streams_full())
+                http_response(s, 503, "Content-Type: text/parameters",
+                              "No-More: sessions", cseq, 0);
+            else
+                http_response(s, 454, NULL, NULL, cseq, 0);
             return 0;
         }
 
-        if (useragent)
-            safe_strncpy(sid->useragent, useragent);
+        if (!useragent_sv.empty()) {
+            size_t copy_len =
+                std::min(useragent_sv.size(), sizeof(sid->useragent) - 1);
+            memcpy(sid->useragent, useragent_sv.data(), copy_len);
+            sid->useragent[copy_len] = '\0';
+        }
 
-        if ((strncasecmp(arg[0], "PLAY", 4) == 0) ||
-            (strncasecmp(arg[0], "GET", 3) == 0))
+        if (starts_with_case_insensitive(arg[0], "PLAY") ||
+            starts_with_case_insensitive(arg[0], "GET"))
             if ((rv = start_play(sid, s)) < 0) {
-                http_response(s, -rv, NULL, NULL, cseq, 0);
+                int code = -rv;
+                // Writers hold sid->mutex; copy under it (data race otherwise).
+                std::string err;
+                {
+                    std::lock_guard<SMutex> lock(sid->mutex);
+                    err = sid->rtsp_error;
+                }
+                // Bodies are defined only for 403/503 error responses.
+                const char *body = nullptr;
+                const char *hdrs = nullptr;
+                if (!err.empty() && (code == 403 || code == 503)) {
+                    body = err.c_str();
+                    hdrs = "Content-Type: text/parameters";
+                }
+                http_response(s, code, hdrs, body, cseq, 0);
                 return 0;
             }
         buf[0] = 0;
-        if (transport) {
+        if (!transport_sv.empty()) {
             int s_timeout;
             char localhost[100];
 
@@ -1435,11 +1526,11 @@ int read_rtsp(sockets *s) {
             s_timeout =
                 ((sid->timeout > 20000) ? sid->timeout : opts.timeout_sec) /
                 1000;
-            get_stream_rhost(sid->sid, ra, sizeof(ra));
+            get_stream_rhost(sid->sid, destination, sizeof(destination));
 
             switch (sid->type) {
             case STREAM_RTSP_UDP:
-                if (atoi(ra) < 224)
+                if (atoi(destination) < 224)
                     snprintf(
                         buf, sizeof(buf),
                         "Transport: "
@@ -1448,7 +1539,7 @@ int read_rtsp(sockets *s) {
                         "d;server_"
                         "port=%d-%d\r\nSession: "
                         "%010d;timeout=%d\r\ncom.ses.streamID: %d",
-                        ra,
+                        destination,
                         get_sock_shost(s->sock, localhost, sizeof(localhost)),
                         get_stream_rport(sid->sid),
                         get_stream_rport(sid->sid) + 1,
@@ -1461,7 +1552,7 @@ int read_rtsp(sockets *s) {
                         "RTP/"
                         "AVP;multicast;destination=%s;port=%d-%d\r\nSession: "
                         "%010d;timeout=%d\r\ncom.ses.streamID: %d",
-                        ra, get_stream_rport(sid->sid),
+                        destination, get_stream_rport(sid->sid),
                         get_stream_rport(sid->sid) + 1, get_session_id(s->sid),
                         s_timeout, sid->sid + 1);
                 break;
@@ -1480,22 +1571,28 @@ int read_rtsp(sockets *s) {
             }
         }
 
-        if (strncasecmp(arg[0], "PLAY", 4) == 0) {
-            char *qm = strchr(arg[1], '?');
-            if (qm)
-                *qm = 0;
+        if (starts_with_case_insensitive(arg[0], "PLAY")) {
+            std::string url_str(arg[1]);
+            auto qm_pos = url_str.find('?');
+            if (qm_pos != std::string::npos) {
+                url_str = url_str.substr(0, qm_pos);
+            }
+            // Target is client-controlled: cut response-splitting bytes.
+            auto crlf = url_str.find_first_of("\r\n");
+            if (crlf != std::string::npos)
+                url_str.erase(crlf);
             if (buf[0])
                 strcat(buf, "\r\n");
 
             snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf) - 1,
                      "RTP-Info: url=%s;seq=%d;rtptime=%jd\r\nRange: npt=0.000-",
-                     arg[1], sid->seq, (getTickUs() / 1000000));
+                     url_str.c_str(), sid->seq.load(), (getTickUs() / 1000000));
         }
         if (buf[0] == 0 && sid->type == STREAM_HTTP)
             snprintf(buf, sizeof(buf),
                      "Content-Type: video/mp2t\r\nConnection: close");
         http_response(s, 200, buf, NULL, cseq, 0);
-    } else if (strncmp(arg[0], "TEARDOWN", 8) == 0) {
+    } else if (starts_with_case_insensitive(arg[0], "TEARDOWN")) {
         if (get_sid(s->sid)) {
             buf[0] = 0;
             sprintf(buf, "Session: %010d", get_session_id(s->sid));
@@ -1503,7 +1600,7 @@ int read_rtsp(sockets *s) {
             http_response(s, 200, buf, NULL, cseq, 0);
         } else
             http_response(s, 454, NULL, NULL, cseq, 0);
-    } else if (strncmp(arg[0], "DESCRIBE", 8) == 0) {
+    } else if (starts_with_case_insensitive(arg[0], "DESCRIBE")) {
         char sbuf[1000];
         char localhost[100];
         char *rv;
@@ -1516,7 +1613,7 @@ int read_rtsp(sockets *s) {
                  "Content-type: application/sdp\r\nContent-Base: rtsp://%s/",
                  get_sock_shost(s->sock, localhost, sizeof(localhost)));
         http_response(s, 200, buf, sbuf, cseq, 0);
-    } else if (strncmp(arg[0], "OPTIONS", 7) == 0) {
+    } else if (starts_with_case_insensitive(arg[0], "OPTIONS")) {
         http_response(s, 200, public_str, NULL, cseq, 0);
     } else {
         http_response(s, 501, public_str, NULL, cseq, 0);
@@ -1531,15 +1628,15 @@ int read_rtsp(sockets *s) {
     }
 
 int read_http(sockets *s) {
-    char *arg[50];
+    if (!s->rlen) // nothing buffered (EOF), nothing to parse
+        return 0;
     char buf[2000]; // the XML should not be larger than 1400 as it will create
                     // problems
     char url[300];
     char ra[50];
     char *space;
     int is_head = 0;
-    int la = 0;
-    static const char *xml =
+    static constexpr char xml[] =
         "<?xml version=\"1.0\"?>"
         "<root xmlns=\"urn:schemas-upnp-org:device-1-0\" configId=\"1\">"
         "<specVersion><major>1</major><minor>1</minor></specVersion>"
@@ -1549,7 +1646,7 @@ int read_http(sockets *s) {
         "manufacturerURL>"
         "<modelDescription>%s for "
         "Linux</modelDescription><modelName>%s</modelName>"
-        "<modelNumber>1.1</modelNumber><modelURL></modelURL><serialNumber>1</"
+        "<modelNumber>%s</modelNumber><modelURL></modelURL><serialNumber>1</"
         "serialNumber><UDN>uuid:%s</UDN>"
         "<iconList>"
         "<icon><mimetype>image/png</mimetype><width>48</width><height>48</"
@@ -1608,14 +1705,10 @@ int read_http(sockets *s) {
     s->rlen = 0;
 
     time_t now;
-    struct tm *info;
     time(&now);
-    info = localtime(&now);
-    sprintf(opts.datetime_current, "%s ", asctime(info));
-    opts.datetime_current[24] = ' ';
-    opts.datetime_current[25] = '\0';
+    format_date(opts.datetime_current, 32, now);
 
-    double seconds = difftime(now, opts.start_time);
+    int seconds = static_cast<int>(difftime(now, opts.start_time));
     int days = seconds / 60 / 60 / 24;
     seconds -= days * 24 * 60 * 60;
     int hours = seconds / 60 / 60;
@@ -1626,21 +1719,27 @@ int read_http(sockets *s) {
     sprintf(opts.time_running, "%.0d%s%02d:%02d:%02d", days,
             days > 0 ? "d " : "", hours, mins, secs);
 
-    bool log_buf = opts.log & DEFAULT_LOG == DEFAULT_LOG;
+    bool log_buf = (opts.log & DEFAULT_LOG) == DEFAULT_LOG;
     LOG("Read HTTP (handle %d) [%s:%d] sid %d, sock %d %s%s", s->sid,
         get_sockaddr_host(s->sa, ra, sizeof(ra)), get_sockaddr_port(s->sa),
         s->sid, s->sock, log_buf ? "\n" : "",
         log_buf ? (const char *)s->buf : "");
 
-    la = split(arg, (char *)s->buf, ARRAY_SIZE(arg), ' ');
+    auto arg = split(std::string_view((char *)s->buf), ' ');
+
+    if (arg.size() < 2)
+        REPLY_AND_RETURN(503);
+
     //      LOG("args: %s -> %s -> %s",arg[0],arg[1],arg[2]);
-    if (strncmp(arg[0], "GET", 3) && strncmp(arg[0], "POST", 4) && !is_head)
+    if (arg[0] != "GET" && arg[0] != "POST" && !is_head)
         REPLY_AND_RETURN(503);
 
     if (!opts.disable_ssdp)
         ssdp_discovery(s);
 
-    if (strcmp(arg[1], "/" DESC_XML) == 0) {
+    std::string_view url_sv = arg[1];
+
+    if (url_sv == "/" DESC_XML) {
         extern int tuner_s2, tuner_t, tuner_c, tuner_t2, tuner_c2, tuner_at,
             tuner_ac;
         char adapters[400];
@@ -1667,7 +1766,7 @@ int read_http(sockets *s) {
             strcpy(adapters, "DVBS2-0,");
         adapters[strlen(adapters) - 1] = 0;
         snprintf(buf, sizeof(buf), xml, opts.name_app, app_name, opts.name_app,
-                 opts.uuid, opts.http_host, adapters,
+                 app_version, opts.uuid, opts.http_host, adapters,
                  opts.playlist ? opts.playlist : "");
         sprintf(headers,
                 "Cache-Control: no-cache\r\nContent-type: "
@@ -1677,52 +1776,69 @@ int read_http(sockets *s) {
         return 0;
     }
 
-    if (strcmp(arg[1], "/state.json") == 0) {
-        char *buf = (char *)malloc(JSON_STATE_MAXLEN);
+    if (url_sv == "/state.json") {
+        char *json = (char *)malloc(JSON_STATE_MAXLEN);
         char *sbuf = (char *)malloc(JSON_STRING_MAXLEN);
         memset(sbuf, 0, JSON_STRING_MAXLEN);
         int len =
-            get_json_state(buf, JSON_STATE_MAXLEN, sbuf, JSON_STRING_MAXLEN);
+            get_json_state(json, JSON_STATE_MAXLEN, sbuf, JSON_STRING_MAXLEN);
         http_response(
             s, 200,
             (char *)("Content-Type: application/json; charset=utf-8\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
                      "Connection: close\r\n"
                      "Access-Control-Allow-Origin: *"),
-            buf, 0, len);
-        free(buf);
+            json, 0, len);
+        free(json);
         free(sbuf);
         return 0;
     }
 
-    if (strcmp(arg[1], "/bandwidth.json") == 0) {
-        char *buf = (char *)malloc(JSON_BANDWIDTH_MAXLEN);
-        int len = get_json_bandwidth(buf, JSON_BANDWIDTH_MAXLEN);
+    if (url_sv == "/bandwidth.json") {
+        char *json = (char *)malloc(JSON_BANDWIDTH_MAXLEN);
+        int len = get_json_bandwidth(json, JSON_BANDWIDTH_MAXLEN);
         http_response(
             s, 200,
             (char *)("Content-Type: application/json; charset=utf-8\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
                      "Connection: close\r\n"
                      "Access-Control-Allow-Origin: *"),
-            buf, 0, len);
-        free(buf);
+            json, 0, len);
+        free(json);
+        return 0;
+    }
+
+    // Shares /state.json's unauthenticated LAN/CORS posture; PIN value and
+    // answer_length are never included in get_json_mmi().
+    if (url_sv == "/mmi.json") {
+        std::string json = get_json_mmi();
+        http_response(
+            s, 200,
+            (char *)("Content-Type: application/json; charset=utf-8\r\n"
+                     "X-Content-Type-Options: nosniff\r\n"
+                     "Connection: close\r\n"
+                     "Access-Control-Allow-Origin: *"),
+            json.data(), 0, static_cast<int>(json.size()));
         return 0;
     }
 
 #ifndef DISABLE_HDHOMERUN
-    if (opts.hdhr_playlist_path && hdhr_handle_http(s, arg, la))
+    if (opts.hdhr_playlist_path && hdhr_handle_http(s, arg))
         return 0;
 #endif
 
     // process file from html directory, the images are just sent back
 
-    if (!strcmp(arg[1], "/"))
-        arg[1] = (char *)"/status.html";
+    if (url_sv == "/")
+        url_sv = "/status.html";
 
-    if (!strchr(arg[1] + 1, '/') && !strstr(arg[1], "..")) {
+    if (url_sv.substr(1).find('/') == std::string_view::npos &&
+        url_sv.find("..") == std::string_view::npos) {
         char ctype[500];
         char *f;
         int nl;
 
-        f = readfile(arg[1], ctype, &nl);
+        f = readfile(url_sv, ctype, &nl);
         if (!f) {
             http_response(s, 404, NULL, NULL, 0, 0);
             return 0;
@@ -1753,7 +1869,7 @@ int close_http(sockets *s) {
         "timeout "
         "%d",
         s->sid, sid ? sid->timeout : -1, sid ? sid->type : -1, s->id, s->sock,
-        s->timeout_ms);
+        s->timeout_ms.load());
     if (sid && ((sid->type == STREAM_RTSP_UDP && sid->timeout != 0) ||
                 (sid->type == 0 && sid->timeout != 0)))
         // Do not close rtsp udp as most likely there was no TEARDOWN at this
@@ -1799,7 +1915,7 @@ int ssdp_notify(sockets *s, int alive) {
         strcatf(buf, ptr, "NTS: ssdp:%s\r\n", alive ? "alive" : "byebye");
         if (alive)
             strcatf(buf, ptr, "SERVER: Linux/1.0 UPnP/1.1 %s/%s\r\n",
-                    opts.name_app, version);
+                    opts.name_app, app_version);
         strcatf(buf, ptr, "USN: uuid:%s%s\r\n", opts.uuid, i == 1 ? "" : nt[i]);
         strcatf(buf, ptr, "BOOTID.UPNP.ORG: %d\r\n", opts.bootid);
         strcatf(buf, ptr, "CONFIGID.UPNP.ORG: 0\r\n");
@@ -1808,10 +1924,10 @@ int ssdp_notify(sockets *s, int alive) {
         strcatf(buf, ptr, "\r\n\r\n");
 
         LOGM("%s packet %d:\n%s", op, i + 1, buf);
-        int wb = sendto(s->sock, buf, ptr, MSG_NOSIGNAL, &ssdp_sa.sa,
-                        SOCKADDR_SIZE(ssdp_sa));
+        ssize_t wb = sendto(s->sock, buf, static_cast<size_t>(ptr),
+                            MSG_NOSIGNAL, &ssdp_sa.sa, SOCKADDR_SIZE(ssdp_sa));
         if (wb != ptr)
-            LOG("incomplete ssdp_discovery: wrote %d out of %d: error %d: %s",
+            LOG("incomplete ssdp_discovery: wrote %zd out of %d: error %d: %s",
                 wb, ptr, errno, strerror(errno));
         ptr = 0;
     }
@@ -1833,23 +1949,25 @@ int ssdp_byebye(sockets *s) { return ssdp_notify(s, 0); }
 
 int ssdp;
 int ssdp_reply(sockets *s) {
-    const char *reply = "HTTP/1.1 200 OK\r\n"
-                        "CACHE-CONTROL: max-age=1800\r\n"
-                        "DATE: %s\r\n"
-                        "EXT:\r\n"
-                        "LOCATION: http://%s/%s\r\n"
-                        "SERVER: Linux/1.0 UPnP/1.1 %s/%s\r\n"
-                        "ST: urn:ses-com:device:SatIPServer:1\r\n"
-                        "USN: uuid:%s::urn:ses-com:device:SatIPServer:1\r\n"
-                        "BOOTID.UPNP.ORG: %d\r\n"
-                        "CONFIGID.UPNP.ORG: 0\r\n"
-                        "DEVICEID.SES.COM: %d\r\n\r\n\0";
-    const char *device_id_conflict = "M-SEARCH * HTTP/1.1\r\n"
-                                     "HOST: %s:1900\r\n"
-                                     "MAN: \"ssdp:discover\"\r\n"
-                                     "ST: urn:ses-com:device:SatIPServer:1\r\n"
-                                     "USER-AGENT: Linux/1.0 UPnP/1.1 %s/%s\r\n"
-                                     "DEVICEID.SES.COM: %d\r\n\r\n\0";
+    static constexpr char reply[] =
+        "HTTP/1.1 200 OK\r\n"
+        "CACHE-CONTROL: max-age=1800\r\n"
+        "DATE: %s\r\n"
+        "EXT:\r\n"
+        "LOCATION: http://%s/%s\r\n"
+        "SERVER: Linux/1.0 UPnP/1.1 %s/%s\r\n"
+        "ST: urn:ses-com:device:SatIPServer:1\r\n"
+        "USN: uuid:%s::urn:ses-com:device:SatIPServer:1\r\n"
+        "BOOTID.UPNP.ORG: %d\r\n"
+        "CONFIGID.UPNP.ORG: 0\r\n"
+        "DEVICEID.SES.COM: %d\r\n\r\n";
+    static constexpr char device_id_conflict[] =
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: %s:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "ST: urn:ses-com:device:SatIPServer:1\r\n"
+        "USER-AGENT: Linux/1.0 UPnP/1.1 %s/%s\r\n"
+        "DEVICEID.SES.COM: %d\r\n\r\n";
     char *man, *man_sd, *didsescom, *ruuid, *rdid;
     char buf[500];
     char ra[50];
@@ -1862,7 +1980,7 @@ int ssdp_reply(sockets *s) {
     s->rtime = s->wtime; // consider the timeout of the discovery operation
 
     ruuid = strcasestr((char *)s->buf, "uuid:");
-    if (ruuid && strncmp(opts.uuid, strip(ruuid + 5), strlen(opts.uuid)) == 0) {
+    if (ruuid && strip(ruuid + 5).starts_with(opts.uuid)) {
         LOGM("Dropping packet from the same UUID as mine (from %s:%d)",
              get_sockaddr_host(s->sa, ra, sizeof(ra)),
              get_sockaddr_port(s->sa));
@@ -1871,25 +1989,25 @@ int ssdp_reply(sockets *s) {
 
     // not my uuid
 
-    bool log_buf = opts.log & DEFAULT_LOG == DEFAULT_LOG;
+    bool log_buf = (opts.log & DEFAULT_LOG) == DEFAULT_LOG;
     LOGM("Received SSDP packet (handle %d) from %s:%d %s%s", s->sock,
          get_sockaddr_host(s->sa, ra, sizeof(ra)), get_sockaddr_port(s->sa),
          log_buf ? "\n" : "", log_buf ? (const char *)s->buf : "");
 
     if (strncasecmp((const char *)s->buf, "NOTIFY", 6) == 0) {
         rdid = strcasestr((char *)s->buf, "DEVICEID.SES.COM:");
-        if (rdid && opts.device_id == map_int(strip(rdid + 17), NULL)) {
+        if (rdid && opts.device_id == parse_int(strip(rdid + 17))) {
             ptr = 0;
             strcatf(buf, ptr, device_id_conflict,
                     opts.bind ? opts.bind : getlocalip(), opts.name_app,
-                    version, opts.device_id);
+                    app_version, opts.device_id);
             LOG("A new device joined the network with the same Device ID:  %s, "
                 "asking to change DEVICEID.SES.COM",
                 get_sockaddr_host(s->sa, ra, sizeof(ra)));
-            int wb = sendto(ssdp, buf, ptr, MSG_NOSIGNAL, &s->sa.sa,
-                            SOCKADDR_SIZE(s->sa));
+            ssize_t wb = sendto(ssdp, buf, static_cast<size_t>(ptr),
+                                MSG_NOSIGNAL, &s->sa.sa, SOCKADDR_SIZE(s->sa));
             if (wb != ptr)
-                LOG("incomplete ssdp_reply notify: wrote %d out of %d: error "
+                LOG("incomplete ssdp_reply notify: wrote %zd out of %d: error "
                     "%d: %s",
                     wb, ptr, errno, strerror(errno));
         }
@@ -1900,7 +2018,7 @@ int ssdp_reply(sockets *s) {
     man = strcasestr((char *)s->buf, "MAN");
     man_sd = strcasestr((char *)s->buf, "ssdp:discover");
     if ((didsescom = strcasestr((char *)s->buf, "DEVICEID.SES.COM:")))
-        did = map_int(didsescom + 17, NULL);
+        did = parse_int(didsescom + 17);
 
     if (man && man_sd && didsescom && (s->rtime < 15000) &&
         did == opts.device_id) // SSDP Device ID clash, only first 5 seconds
@@ -1922,17 +2040,18 @@ int ssdp_reply(sockets *s) {
 
     ptr = 0;
     strcatf(buf, ptr, reply, get_current_timestamp(), opts.http_host,
-            opts.xml_path, opts.name_app, version, opts.uuid, opts.bootid, did);
+            opts.xml_path, opts.name_app, app_version, opts.uuid, opts.bootid,
+            did);
 
     LOGM("Send Reply SSDP packet (fd: %d) %s:%d, bootid: %d deviceid: %d http: "
          "%s\n%s",
          ssdp, get_sockaddr_host(s->sa, ra, sizeof(ra)),
          get_sockaddr_port(s->sa), opts.bootid, did, opts.http_host, buf);
     // use ssdp (unicast) even if received to multicast address
-    int wb =
-        sendto(ssdp, buf, ptr, MSG_NOSIGNAL, &s->sa.sa, SOCKADDR_SIZE(s->sa));
+    ssize_t wb = sendto(ssdp, buf, static_cast<size_t>(ptr), MSG_NOSIGNAL,
+                        &s->sa.sa, SOCKADDR_SIZE(s->sa));
     if (wb != ptr)
-        LOG("incomplete ssdp_reply: wrote %d out of %d: error %d: %s", wb, ptr,
+        LOG("incomplete ssdp_reply: wrote %zd out of %d: error %d: %s", wb, ptr,
             errno, strerror(errno));
     return 0;
 }
@@ -2018,20 +2137,12 @@ int main(int argc, char *argv[]) {
         if ((ssdp1 = udp_bind(opts.disc_host, 1900, 1)) < 1)
             FAIL("SSDP: Could not bind on %s udp port 1900", opts.disc_host);
         if (opts.bind_dev) {
-#if defined(SO_BINDTODEVICE)
-            struct ifreq ifr;
-            memset(&ifr, 0, sizeof(ifr));
-            snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", opts.bind_dev);
-            if (setsockopt(ssdp, SOL_SOCKET, SO_BINDTODEVICE, (void *)&ifr,
-                           sizeof(ifr)) < 0)
-                LOG("SSDP: Failed to set SO_BINDTODEVICE to %s", opts.bind_dev);
-            if (setsockopt(ssdp1, SOL_SOCKET, SO_BINDTODEVICE, (void *)&ifr,
-                           sizeof(ifr)) < 0)
-                LOG("SSDP: Failed to set SO_BINDTODEVICE to %s", opts.bind_dev);
-            LOG("SSDP: Bound to device %s", opts.bind_dev);
-#else
-            LOG("SSDP: Binding to device with SO_BINDTODEVICE not supported!");
-#endif
+            if (socket_bind_dev_ok(ssdp) && socket_bind_dev_ok(ssdp1)) {
+                LOG("SSDP: Bound to device %s", opts.bind_dev);
+            } else {
+                LOG("SSDP: Device %s unavailable, using IP binding",
+                    opts.bind_dev);
+            }
         }
 
         si = sockets_add(ssdp, NULL, -1, TYPE_UDP, (socket_action)ssdp_reply,
@@ -2113,16 +2224,14 @@ int main(int argc, char *argv[]) {
 
     write_pid_file();
     select_and_execute(NULL);
+    join_thread();
     unlink(pid_file);
-#ifndef DISABLE_PMT
-    pmt_destroy();
-#endif
     LOG0("Closing...");
 #ifndef DISABLE_SRT
     srt_listener_close();
     srt_cleanup();
 #endif
-    free_all();
+    free_all_adapters();
     free(opts.command_line);
     LOG0("Exit OK.");
     if (opts.slog)
@@ -2172,9 +2281,10 @@ int readBootID() {
     return opts.bootid;
 }
 
-void http_response(sockets *s, int rc, char *ah, char *desc, int cseq, int lr) {
+void http_response(sockets *s, int rc, const char *ah, const char *desc,
+                   int cseq, int lr) {
     int binary = 0;
-    char *desc1;
+    const char *desc1;
     char ra[50];
     const char *d;
     const char *proto;
@@ -2195,10 +2305,11 @@ void http_response(sockets *s, int rc, char *ah, char *desc, int cseq, int lr) {
         return;
     }
 
-    if (!ah || !ah[0])
+    // Public is only valid on OPTIONS 200 and 501 responses.
+    if ((!ah || !ah[0]) && rc == 501)
         ah = public_str;
     if (!desc)
-        desc = (char *)"";
+        desc = "";
     if (rc == 200)
         d = "OK";
     else if (rc == 400)
@@ -2223,7 +2334,7 @@ void http_response(sockets *s, int rc, char *ah, char *desc, int cseq, int lr) {
     desc1 = desc;
     resp[sizeof(resp) - 1] = 0;
     if (!lr)
-        lr = strlen(desc);
+        lr = static_cast<int>(strlen(desc));
     else {
         binary = 1;
         desc1 = (char *)"";
@@ -2242,9 +2353,9 @@ void http_response(sockets *s, int rc, char *ah, char *desc, int cseq, int lr) {
         strlcatf(resp, sizeof(resp) - 1, lresp, "CSeq: %d\r\n", cseq);
     if (rc != 501)
         strlcatf(resp, sizeof(resp) - 1, lresp, "Server: %s/%s\r\n", app_name,
-                 version);
+                 app_version);
 
-    if (rc != 454 && rc != 404)
+    if (ah && ah[0] && rc != 454 && rc != 404)
         strlcatf(resp, sizeof(resp) - 1, lresp, "%s\r\n", ah);
 
     if (lr > 0) {
@@ -2254,7 +2365,7 @@ void http_response(sockets *s, int rc, char *ah, char *desc, int cseq, int lr) {
     } else
         strlcatf(resp, sizeof(resp) - 1, lresp, "\r\n");
 
-    bool log_buf = opts.log & DEFAULT_LOG == DEFAULT_LOG;
+    bool log_buf = (opts.log & DEFAULT_LOG) == DEFAULT_LOG;
     LOG("Reply %s(handle %d) [%s:%d] content_len:%d, sock %d %s%s",
         (lresp == sizeof(resp) - 1) ? "(message truncated) " : "", s->sock,
         get_sockaddr_host(s->sa, ra, sizeof(ra)), get_sockaddr_port(s->sa), lr,
@@ -2264,8 +2375,8 @@ void http_response(sockets *s, int rc, char *ah, char *desc, int cseq, int lr) {
     iov[0].iov_base = resp;
     iov[0].iov_len = strlen(resp);
     if (binary) {
-        iov[1].iov_base = desc;
-        iov[1].iov_len = lr;
+        iov[1].iov_base = const_cast<char *>(desc);
+        iov[1].iov_len = static_cast<size_t>(lr);
     }
     sockets_writev_prio(s->id, iov, binary ? 2 : 1, 1);
 }
@@ -2291,6 +2402,6 @@ _symbols minisatip_sym[] = {
     {"time_running", VAR_PSTRING, &opts.time_running, 0, 0, 0},
     {"run_user", VAR_INT, &opts.run_user, 1, 0, 0},
     {"run_pid", VAR_INT, &opts.run_pid, 1, 0, 0},
-    {"version", VAR_STRING, &version, 1, 0, 0},
+    {"version", VAR_STRING, &app_version, 1, 0, 0},
     {"command_line", VAR_PSTRING, &opts.command_line, 1, 0, 0},
     {NULL, 0, NULL, 0, 0, 0}};

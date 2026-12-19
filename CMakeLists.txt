@@ -1,43 +1,75 @@
 cmake_minimum_required(VERSION 3.16)
 
-# Determine version from git
-execute_process(
-    COMMAND git describe --abbrev=0 --tags
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    OUTPUT_VARIABLE GIT_TAG
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-)
-execute_process(
-    COMMAND git rev-parse --short HEAD
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    OUTPUT_VARIABLE GIT_REVISION
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-)
-
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    message(STATUS "Setting build type to 'DEBUG' as default.")
-    set(CMAKE_BUILD_TYPE "Debug" CACHE STRING "Choose the build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+# Determine version from git, only in minisatip's own checkout: a tarball
+# unpacked inside another repository would get that repository's tag.
+if(EXISTS ${CMAKE_SOURCE_DIR}/.git)
+    execute_process(
+        COMMAND git describe --abbrev=0 --tags
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE GIT_TAG
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    execute_process(
+        COMMAND git rev-parse --short HEAD
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        OUTPUT_VARIABLE GIT_REVISION
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
 endif()
 
-if(DEFINED ENV{PR})
-    set(VERSION_STRING "${GIT_TAG}+PR$ENV{PR}~${GIT_REVISION}")
-else()
-    set(VERSION_STRING "${GIT_TAG}~${GIT_REVISION}")
-endif()
-
+# -DVERSION_STRING wins; without it and without git metadata, as in a
+# release tarball, the version is "unknown"
 if(NOT VERSION_STRING)
-    set(VERSION_STRING "unknown")
+    if(DEFINED ENV{PR})
+        set(VERSION_STRING "${GIT_TAG}+PR$ENV{PR}~${GIT_REVISION}")
+    elseif(GIT_TAG OR GIT_REVISION)
+        set(VERSION_STRING "${GIT_TAG}~${GIT_REVISION}")
+    else()
+        set(VERSION_STRING "unknown")
+    endif()
 endif()
 
 project(minisatip VERSION 2.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
+include(CheckPIESupported)
+
+# The build type alone decides the optimization: RelWithDebInfo unless one is
+# given, or Debug for -DDEBUG=ON, chosen again when DEBUG changes.
+get_property(MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT MULTI_CONFIG AND (NOT CMAKE_BUILD_TYPE OR
+   "${CMAKE_BUILD_TYPE}" STREQUAL "${MINISATIP_DEFAULT_BUILD_TYPE}"))
+    if(DEBUG)
+        set(DEFAULT_BUILD_TYPE "Debug")
+    else()
+        set(DEFAULT_BUILD_TYPE "RelWithDebInfo")
+    endif()
+    if(NOT "${CMAKE_BUILD_TYPE}" STREQUAL "${DEFAULT_BUILD_TYPE}")
+        message(STATUS "Setting build type to '${DEFAULT_BUILD_TYPE}' as default.")
+    endif()
+    set(MINISATIP_DEFAULT_BUILD_TYPE "${DEFAULT_BUILD_TYPE}" CACHE INTERNAL "")
+    set(CMAKE_BUILD_TYPE "${DEFAULT_BUILD_TYPE}" CACHE STRING "Choose the build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+endif()
 
 set(DVBCSA_DEFAULT OFF)
 set(DVBCA_DEFAULT OFF)
 set(NETCVCLIENT_DEFAULT OFF)
 set(NEWCAMD_DEFAULT OFF)
 set(CXX23_DEFAULT OFF)
+set(DDCI_DEFAULT OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(DDCI_DEFAULT ON)
+endif()
+
+option(STATIC "Build with static linking" OFF)
+
+if(STATIC)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .a)
+else()
+    set(CMAKE_FIND_LIBRARY_SUFFIXES .so .a)
+endif()
 
 # Detect available libraries for setting defaults
 find_library(DVBCSA_LIBRARY dvbcsa)
@@ -67,10 +99,10 @@ if(NETCEIVER_LIBRARY AND NETCEIVER_INCLUDE_DIR)
     set(NETCVCLIENT_DEFAULT ON)
 endif()
 
-set(MINISATIP_LIBS pthread)
+find_package(Threads REQUIRED)
+set(MINISATIP_LIBS Threads::Threads)
 if(STDCPPEXP_LIBRARY)
     set(CXX23_DEFAULT ON)
-    list(APPEND MINISATIP_LIBS ${STDCPPEXP_LIBRARY})
 endif()
 
 # Build options
@@ -79,13 +111,15 @@ option(DVBCA "Enable DVB-CA support" ${DVBCA_DEFAULT})
 option(NETCVCLIENT "Enable NetCeiver client support" ${NETCVCLIENT_DEFAULT})
 option(NEWCAMD "Enable newcamd descrambler client" ${NEWCAMD_DEFAULT})
 option(LINUXDVB "Enable Linux DVB support" ON)
+option(DDCI "Enable DDCI support" ${DDCI_DEFAULT})
 option(CXX23 "Enable C++23 features (stacktrace)" ${CXX23_DEFAULT})
-option(STATIC "Build with static linking" OFF)
 option(DEBUG "Enable debug/sanitizer build" OFF)
+option(DEV_WARNINGS "Strict warnings, treated as errors (development build)" OFF)
 option(SRT "Enable SRT support" ${SRT_DEFAULT})
 option(USERSPACE_DVB "Enable userspace DVB driver via dvb-libusb (statically linked)" OFF)
 option(HDHOMERUN "Enable HDHomeRun tuner emulation" OFF)
 option(BUILD_TESTING "Build tests" OFF)
+option(TEST_SANITIZERS "Build tests with AddressSanitizer/LeakSanitizer" ON)
 
 # Platform detection
 if(APPLE)
@@ -93,16 +127,43 @@ if(APPLE)
     set(DVBCA OFF)
     set(NETCVCLIENT OFF)
     # NEWCAMD intentionally stays available on macOS — it only needs libcrypto.
+    set(DDCI OFF)
 endif()
 
-# Compute derived feature flags
-set(DDCI OFF)
-if(DVBCA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(DDCI ON)
+if(CXX23 AND STDCPPEXP_LIBRARY)
+    list(APPEND MINISATIP_LIBS ${STDCPPEXP_LIBRARY})
+endif()
+
+# DDCI needs DVBCA symbols and Linux DVB headers
+if(DDCI AND NOT DVBCA)
+    message(STATUS "DDCI requires DVBCA, disabling DDCI")
+    set(DDCI OFF)
+endif()
+if(DDCI AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(STATUS "DDCI requires Linux, disabling DDCI")
+    set(DDCI OFF)
 endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Some 32-bit targets need libatomic for 64-bit std::atomic operations.
+include(CheckCXXSourceCompiles)
+set(ATOMIC_TEST_SOURCE "#include <atomic>
+int main() {
+    std::atomic<long long> value{0};
+    return static_cast<int>(value.fetch_add(1, std::memory_order_relaxed));
+}")
+check_cxx_source_compiles("${ATOMIC_TEST_SOURCE}" MINISATIP_HAS_NATIVE_64BIT_ATOMICS)
+if(NOT MINISATIP_HAS_NATIVE_64BIT_ATOMICS)
+    set(_MINISATIP_REQUIRED_LIBRARIES "${CMAKE_REQUIRED_LIBRARIES}")
+    set(CMAKE_REQUIRED_LIBRARIES "${CMAKE_REQUIRED_LIBRARIES};atomic")
+    check_cxx_source_compiles("${ATOMIC_TEST_SOURCE}" MINISATIP_HAS_LIBATOMIC)
+    set(CMAKE_REQUIRED_LIBRARIES "${_MINISATIP_REQUIRED_LIBRARIES}")
+    if(NOT MINISATIP_HAS_LIBATOMIC)
+        message(FATAL_ERROR "64-bit atomics require libatomic, but it could not be linked")
+    endif()
+endif()
 
 # Export compile commands for IDE support
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -113,25 +174,41 @@ set(CONFIG_CONTENT "// Auto-generated configuration header\n#ifndef CONFIG_H\n#d
 
 foreach(OPT ${OPTIONS})
     if(NOT ${OPT})
-        string(APPEND CONFIG_CONTENT "#define DISABLE_${OPT}\n")
+        string(APPEND CONFIG_CONTENT "#ifndef DISABLE_${OPT}\n#define DISABLE_${OPT}\n#endif\n")
         message(STATUS "Option ${OPT} disabled")
     endif()
 endforeach()
 
 string(APPEND CONFIG_CONTENT "#ifndef VERSION\n#define VERSION \"${VERSION_STRING}\"\n#endif\n")
 string(APPEND CONFIG_CONTENT "\n#endif // CONFIG_H\n")
-file(WRITE ${CMAKE_BINARY_DIR}/config.h "${CONFIG_CONTENT}")
+# configure_file() only touches config.h when its content changes, so a
+# reconfigure does not rebuild everything
+file(WRITE ${CMAKE_BINARY_DIR}/config.h.tmp "${CONFIG_CONTENT}")
+configure_file(${CMAKE_BINARY_DIR}/config.h.tmp ${CMAKE_BINARY_DIR}/config.h COPYONLY)
 
 # Common compile flags
 add_compile_options(
     -Wall
     -Wno-date-time
     -Wno-switch
-    -fPIC
     -fno-common
     -fno-omit-frame-pointer
     -Warray-bounds
 )
+
+# The development build: strict warnings, all of them errors
+if(DEV_WARNINGS)
+    add_compile_options(
+        -pedantic-errors
+        -Wextra
+        -Wformat=2
+        -Wconversion
+        -Wsign-conversion
+        -Wshadow
+        -Wnull-dereference
+        -Werror
+    )
+endif()
 
 if(DEBUG)
     add_compile_options(
@@ -146,30 +223,28 @@ if(DEBUG)
         -fsanitize=leak
         -fsanitize=undefined
     )
-    if(NOT APPLE)
+    # clang links its sanitizer runtimes statically with one option
+    if(NOT APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        add_link_options(-static-libsan)
+    elseif(NOT APPLE)
         add_link_options(
             -static-libasan
             -static-libubsan
             -static-liblsan
         )
     endif()
-else()
-    add_compile_options(-O2)
 endif()
 
-# NetCeiver XML2 flags
+# A position independent executable, not -fPIC code: PIC makes every global
+# call interposable. Static builds stay non-PIE.
+if(NOT STATIC)
+    check_pie_supported()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
+# The imported target brings its headers in as system headers
 if(NETCVCLIENT)
-    execute_process(
-        COMMAND xml2-config --cflags
-        OUTPUT_VARIABLE XML2_CFLAGS
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-        RESULT_VARIABLE XML2_CONFIG_RESULT
-    )
-    if(XML2_CONFIG_RESULT EQUAL 0 AND XML2_CFLAGS)
-        separate_arguments(XML2_CFLAGS_LIST UNIX_COMMAND "${XML2_CFLAGS}")
-        add_compile_options(${XML2_CFLAGS_LIST})
-    endif()
+    find_package(LibXml2 REQUIRED)
 endif()
 
 # Core source and library lists
@@ -193,15 +268,16 @@ set(MINISATIP_SOURCES
     src/tables.cpp
     src/dvbapi.cpp
     src/satipc.cpp
+    src/hw_descrambler.cpp
 )
 
 if(DVBCSA)
     list(APPEND MINISATIP_SOURCES src/csa.cpp)
-    list(APPEND MINISATIP_LIBS dvbcsa)
+    list(APPEND MINISATIP_LIBS ${DVBCSA_LIBRARY})
 endif()
 if(DVBCA)
     list(APPEND MINISATIP_SOURCES src/ca.cpp src/aes.cpp)
-    list(APPEND MINISATIP_LIBS crypto dl)
+    list(APPEND MINISATIP_LIBS ${CRYPTO_LIBRARY} dl)
 endif()
 if(NEWCAMD)
     list(APPEND MINISATIP_SOURCES src/newcamd.cpp)
@@ -217,14 +293,14 @@ if(NEWCAMD OR DVBCA)
 endif()
 if(NETCVCLIENT)
     list(APPEND MINISATIP_SOURCES src/netceiver.cpp)
-    list(APPEND MINISATIP_LIBS netceiver xml2 lzma z)
+    list(APPEND MINISATIP_LIBS ${NETCEIVER_LIBRARY} LibXml2::LibXml2 lzma z)
 endif()
 if(DDCI)
     list(APPEND MINISATIP_SOURCES src/ddci.cpp)
 endif()
 if(SRT)
     list(APPEND MINISATIP_SOURCES src/srt.cpp)
-    list(APPEND MINISATIP_LIBS srt)
+    list(APPEND MINISATIP_LIBS ${SRT_LIBRARY})
 endif()
 if(USERSPACE_DVB)
     # Two ways to provide dvb-libusb:
@@ -235,7 +311,25 @@ if(USERSPACE_DVB)
     #      target arch, install to a per-arch prefix, then point
     #      minisatip's configure at the same prefix)
     if(DVB_LIBUSB_SOURCE_DIR)
+        # dvb-libusb builds with its own flags: keep minisatip's
+        # DEV_WARNINGS (-Werror etc.) out of the subproject.
+        get_directory_property(_minisatip_compile_options COMPILE_OPTIONS)
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "")
         add_subdirectory(${DVB_LIBUSB_SOURCE_DIR} dvb_libusb_build EXCLUDE_FROM_ALL)
+        set_directory_properties(PROPERTIES
+            COMPILE_OPTIONS "${_minisatip_compile_options}")
+        # Treat its headers as system headers, as an installed package's are
+        get_target_property(_dvb_libusb_target dvb_libusb::dvb_libusb
+            ALIASED_TARGET)
+        if(NOT _dvb_libusb_target)
+            set(_dvb_libusb_target dvb_libusb::dvb_libusb)
+        endif()
+        get_target_property(_dvb_libusb_includes ${_dvb_libusb_target}
+            INTERFACE_INCLUDE_DIRECTORIES)
+        if(_dvb_libusb_includes)
+            set_property(TARGET ${_dvb_libusb_target} APPEND PROPERTY
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES ${_dvb_libusb_includes})
+        endif()
     else()
         find_package(dvb_libusb CONFIG REQUIRED)
     endif()
@@ -248,50 +342,40 @@ endif()
 if(NOT APPLE)
     list(APPEND MINISATIP_LIBS rt)
 endif()
-
-# Main library
-add_library(minisatip_lib OBJECT ${MINISATIP_SOURCES})
-target_include_directories(minisatip_lib PUBLIC
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_BINARY_DIR}
-)
-if(NEWCAMD OR DVBCA)
-    target_include_directories(minisatip_lib PUBLIC ${OPENSSL_INCLUDE_DIR})
-endif()
-target_compile_options(minisatip_lib PRIVATE -include ${CMAKE_BINARY_DIR}/config.h)
-if(SRT)
-    target_include_directories(minisatip_lib PUBLIC ${SRT_INCLUDE_DIR})
-endif()
-if(USERSPACE_DVB)
-    # Propagate dvb_libusb's INTERFACE include dirs (its public headers
-    # like <dvb_handle/...>, <dvb_em28xx/...>) to the OBJECT lib so
-    # userspace_dvb.cpp compiles. The executable's link step pulls the
-    # archive via MINISATIP_LIBS; this is just compile-side resolution.
-    target_link_libraries(minisatip_lib PRIVATE dvb_libusb::dvb_libusb)
-endif()
-if(STDCPPEXP_LIBRARY)
-    target_link_libraries(minisatip_lib PRIVATE ${STDCPPEXP_LIBRARY})
+if(NOT MINISATIP_HAS_NATIVE_64BIT_ATOMICS)
+    # Keep libatomic after libraries that may reference its symbols.
+    list(APPEND MINISATIP_LIBS atomic)
 endif()
 
 # Main executable
-add_executable(minisatip $<TARGET_OBJECTS:minisatip_lib>)
+add_executable(minisatip ${MINISATIP_SOURCES})
 target_include_directories(minisatip PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_BINARY_DIR}
 )
+target_compile_options(minisatip PRIVATE -include ${CMAKE_BINARY_DIR}/config.h)
+if(SRT)
+    target_include_directories(minisatip SYSTEM PRIVATE ${SRT_INCLUDE_DIR})
+endif()
+if(NETCVCLIENT)
+    target_include_directories(minisatip SYSTEM PRIVATE ${NETCEIVER_INCLUDE_DIR})
+endif()
+if(NEWCAMD OR DVBCA)
+    target_include_directories(minisatip SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
 set_target_properties(minisatip PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 if(STATIC)
     # Full static linking with -static flag
     target_link_options(minisatip PRIVATE -static)
-    # Add atomic library for static MIPS builds
-    if(CMAKE_CXX_COMPILER_TARGET MATCHES "mipsel")
-        list(APPEND MINISATIP_LIBS atomic)
-    endif()
 endif()
 
 target_link_libraries(minisatip PRIVATE ${MINISATIP_LIBS})
-install(TARGETS minisatip RUNTIME DESTINATION bin)
+install(TARGETS minisatip RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+# The web interface: -R <datadir>/minisatip/html, or <datadir>/minisatip as
+# working directory (-R defaults to html); status.html is executable in git
+install(DIRECTORY html/ DESTINATION ${CMAKE_INSTALL_DATADIR}/minisatip/html
+    FILE_PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
 
 # Testing
 if(BUILD_TESTING)
@@ -300,7 +384,7 @@ if(BUILD_TESTING)
     set(TEST_LIBS
         crypto
         dl
-        pthread
+        Threads::Threads
     )
     if(SRT)
         list(APPEND TEST_LIBS srt)
@@ -311,19 +395,29 @@ if(BUILD_TESTING)
     if(DVBCSA_LIBRARY)
         list(APPEND TEST_LIBS dvbcsa)
     endif()
+    if(NOT MINISATIP_HAS_NATIVE_64BIT_ATOMICS)
+        list(APPEND TEST_LIBS atomic)
+    endif()
 
     set(TEST_SOURCES
         tests/test_adapter.cpp
         tests/test_opts.cpp
         tests/test_ca.cpp
+        tests/test_dvbapi.cpp
         tests/test_pmt.cpp
         tests/test_ddci.cpp
         tests/test_dvb.cpp
         tests/test_minisatip.cpp
         tests/test_utils.cpp
 	tests/test_satipc.cpp
+        tests/test_satipc_rtsp.cpp
         tests/test_socketworks.cpp
         tests/utils/test_utils_dir.cpp
+        tests/test_stream.cpp
+        tests/test_hw_descrambler.cpp
+        tests/test_srt.cpp
+        tests/test_dvb_charset.cpp
+        tests/test_segmented_pool.cpp
     )
 
     # Re-use MINISATIP_SOURCES and adjust for tests
@@ -343,7 +437,6 @@ if(BUILD_TESTING)
         ${CMAKE_BINARY_DIR}
     )
     target_compile_definitions(test_main_lib PRIVATE
-        ENIGMA
         TESTING
         DDCI_TEST
         DISABLE_STACKTRACE
@@ -354,11 +447,13 @@ if(BUILD_TESTING)
     if(NOT DVBCSA_LIBRARY)
         target_compile_definitions(test_main_lib PRIVATE DISABLE_DVBCSA)
     endif()
-    target_compile_options(test_main_lib PRIVATE
-        -fsanitize=address
-        -fno-omit-frame-pointer
-        -fsanitize=leak
-    )
+    target_compile_options(test_main_lib PRIVATE -fno-omit-frame-pointer)
+    if(TEST_SANITIZERS)
+        target_compile_options(test_main_lib PRIVATE
+            -fsanitize=address
+            -fsanitize=leak
+        )
+    endif()
 
     foreach(TEST_SOURCE ${TEST_SOURCES})
         get_filename_component(TEST_NAME ${TEST_SOURCE} NAME_WE)
@@ -368,7 +463,6 @@ if(BUILD_TESTING)
             ${CMAKE_BINARY_DIR}
         )
         target_compile_definitions(${TEST_NAME} PRIVATE
-            ENIGMA
             TESTING
             DDCI_TEST
             DISABLE_STACKTRACE
@@ -379,18 +473,21 @@ if(BUILD_TESTING)
         if(NOT DVBCSA_LIBRARY)
             target_compile_definitions(${TEST_NAME} PRIVATE DISABLE_DVBCSA)
         endif()
-        target_compile_options(${TEST_NAME} PRIVATE
-            -fsanitize=address
-            -fno-omit-frame-pointer
-            -fsanitize=leak
-        )
-        target_link_options(${TEST_NAME} PRIVATE
-            -fsanitize=address
-            -fsanitize=leak
-        )
+        target_compile_options(${TEST_NAME} PRIVATE -fno-omit-frame-pointer)
+        if(TEST_SANITIZERS)
+            target_compile_options(${TEST_NAME} PRIVATE
+                -fsanitize=address
+                -fsanitize=leak
+            )
+            target_link_options(${TEST_NAME} PRIVATE
+                -fsanitize=address
+                -fsanitize=leak
+            )
+        endif()
         target_link_libraries(${TEST_NAME} PRIVATE ${TEST_LIBS})
         add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
     endforeach()
 endif()
 
-message(STATUS "Version: ${VERSION_STRING}, FLAGS: ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_DEBUG} ${CMAKE_CXX_FLAGS_RELEASE}")
+string(TOUPPER "${CMAKE_BUILD_TYPE}" BUILD_TYPE_UPPER)
+message(STATUS "Version: ${VERSION_STRING}, build type: ${CMAKE_BUILD_TYPE}, FLAGS: ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${BUILD_TYPE_UPPER}}")

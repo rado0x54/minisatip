@@ -42,7 +42,7 @@ typedef struct struct_satipc {
     int satip_fe;
     char last_cmd;
     satipc_transport_type transport_type;
-    char no_pids_all;
+    bool no_pids_all;
     char state;
     int64_t last_setup, last_connect, last_close, last_response_sent;
     uint8_t addpids, setup_pids;
@@ -63,6 +63,9 @@ typedef struct struct_satipc {
                                 // can be restarted
     bool restart_when_tune;
     bool restart_needed;
+    bool restart_pending; // the poller closes the RTSP socket and
+                          // opens the next one (restart_when_tune)
+    int64_t restart_time; // when the restart was asked for
     bool expect_reply;
 
     bool want_commit;
@@ -74,14 +77,30 @@ typedef struct struct_satipc {
     int udp_sock = -1; // UDP socket for SRT
     std::string
         srt_streamid; // random SRT stream ID for caller/listener correlation
+    // Set while a timeout owns the SRT restart; serializes restarts.
+    bool srt_restart_claimed;
 #endif
 } satipc;
 
 extern satipc *satip[];
 
-void find_satip_adapter(adapter **a);
+#define MAX_SATIP_XML 20
+typedef struct satip_xml_data {
+    char url[100];
+    char host[64];
+    int port;
+    char xml[4000];
+    int tuners[MAX_DVBAPI_SYSTEMS];
+} Ssatip_xml_data;
+
+void find_satip_adapter();
 int satip_getxml(void *);
-char *init_satip_pointer(int len);
+char *init_satip_pointer(size_t len);
 int satipc_timeout(sockets *s);
 void get_s2_url(adapter *ad, char *url, int url_len);
+// Timeout-race helpers (defined in satipc.cpp, unit-tested).
+void satipc_drop_rtsp_socket(adapter *ad, satipc *sip, int id, int fe, int dvr);
+#ifndef DISABLE_SRT
+void satipc_abort_srt(adapter *ad, satipc *sip, SRTSOCKET fresh);
+#endif
 #endif

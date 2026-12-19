@@ -8,6 +8,9 @@
 
 #include "socketworks.h"
 
+#include <string_view>
+#include <vector>
+
 #define HDHR_MAX_CHANNELS 2000
 #define HDHR_NAME_LEN 96
 #define HDHR_URL_LEN 512
@@ -20,7 +23,7 @@ typedef struct hdhr_channel {
 } hdhr_channel_t;
 
 int hdhr_init(void);
-int hdhr_handle_http(sockets *s, char **arg, int la);
+int hdhr_handle_http(sockets *s, const std::vector<std::string_view> &arg);
 int hdhr_udp_reply(sockets *s);
 
 #endif // DISABLE_HDHOMERUN

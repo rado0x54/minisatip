@@ -26,7 +26,9 @@
 #include "pmt.h"
 #include "socketworks.h"
 #include "srt.h"
+#include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -34,6 +36,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <ranges>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,32 +57,30 @@
 
 #define DEFAULT_LOG LOG_STREAM
 
-streams *st[MAX_STREAMS];
-SMutex st_mutex, bw_mutex;
+SegmentedPool<streams *, STREAMS_BUCKETS> streams_pool;
+SMutex bw_mutex;
 extern int tuner_s2, tuner_t, tuner_c, tuner_t2, tuner_c2;
 int pmt_process_stream(adapter *ad);
 
-streams *get_stream(int i) {
-    return (i >= 0 && i < MAX_STREAMS && st[i] && st[i]->enabled) ? st[i]
-                                                                  : NULL;
-}
+streams *get_stream(int i) { return get_sid_nw(i); }
 
 streams *get_sid1(int sid, const char *file, int line) {
-    if (sid < 0 || sid >= MAX_STREAMS || !st[sid] || st[sid]->enabled == 0) {
+    streams *s = get_sid_nw(sid);
+    if (!s) {
         LOG("%s:%d get_sid returns NULL for s_id = %d", file, line, sid);
         return NULL;
     }
-    return st[sid];
+    return s;
 }
 
-char *describe_streams(sockets *s, char *req, char *sbuf, int size) {
-    char *stream_id, dad[1000], localhost[100];
-    int i, sidf, do_play = 0, streams_enabled = 0;
-    streams *sid, *sid2;
+char *describe_streams(sockets *s, std::string_view req, char *sbuf, int size) {
+    char dad[1000], localhost[100];
+    int sidf, do_play = 0, streams_enabled = 0;
+    streams *sid;
     int do_all = 1;
     int is_ipv6 = 0;
 
-    if (s->sid == -1 && strchr(req, '?'))
+    if (s->sid == -1 && req.contains('?'))
         setup_stream(req, s);
 
     sidf = get_session_id(s->sid);
@@ -91,39 +92,40 @@ char *describe_streams(sockets *s, char *req, char *sbuf, int size) {
     is_ipv6 = strchr(localhost, ':') != NULL;
 
     snprintf(
-        sbuf, size - 1,
+        sbuf, static_cast<size_t>(size - 1),
         "v=0\r\no=- %010d %010d IN %s %s\r\ns=SatIPServer:1 %d,%d,%d\r\nt=0 "
         "0\r\n",
         sidf, sidf, is_ipv6 ? "IP6" : "IP4", localhost, tuner_s2,
         tuner_t + tuner_t2, tuner_c + tuner_c2);
-    if (strchr(req, '?'))
+    if (req.contains('?'))
         do_all = 0;
 
-    if ((stream_id = strstr(req, "stream="))) {
+    auto stream_id_pos = req.find("stream=");
+    if (stream_id_pos != std::string_view::npos) {
         do_all = 0;
-        sid = get_sid(map_int(stream_id + 7, NULL) - 1);
+        sid = get_sid(parse_int(req.substr(stream_id_pos + 7)) - 1);
         if (sid == NULL)
             return NULL;
     }
 
     if (do_all) {
-        for (i = 0; i < MAX_STREAMS; i++)
-            if ((sid2 = get_sid_nw(i))) {
-                int slen = strlen(sbuf);
-                streams_enabled++;
-                strlcatf(sbuf, size, slen,
-                         "m=video %d RTP/AVP 33\r\nc=IN IP4 "
-                         "0.0.0.0\r\na=control:stream=%d\r\na=fmtp:33 "
-                         "%s\r\na=%s\r\n",
-                         get_sockaddr_port(sid2->sa), i + 1,
-                         describe_adapter(i, sid2->adapter, dad, sizeof(dad)),
-                         sid2->do_play ? "sendonly" : "inactive");
-                if (size - slen < 10)
-                    LOG_AND_RETURN(sbuf, "DESCRIBE BUFFER is full");
-            }
+        for (streams *sid2 : streams_pool) {
+            int slen = static_cast<int>(strlen(sbuf));
+            streams_enabled++;
+            strlcatf(
+                sbuf, size, slen,
+                "m=video %d RTP/AVP 33\r\nc=IN IP4 "
+                "0.0.0.0\r\na=control:stream=%d\r\na=fmtp:33 "
+                "%s\r\na=%s\r\n",
+                get_sockaddr_port(sid2->sa), sid2->id + 1,
+                describe_adapter(sid2->id, sid2->adapter, dad, sizeof(dad)),
+                sid2->do_play ? "sendonly" : "inactive");
+            if (size - slen < 10)
+                LOG_AND_RETURN(sbuf, "DESCRIBE BUFFER is full");
+        }
     }
     if (!streams_enabled) {
-        int slen = strlen(sbuf);
+        int slen = static_cast<int>(strlen(sbuf));
         int s_id = 1;
         char *tp;
         if (sid) {
@@ -149,47 +151,23 @@ void set_stream_parameters(int s_id, transponder *t) {
     sid = get_sid(s_id);
     if (!sid || !sid->enabled)
         return;
-    if (t->apids && t->apids[0] >= '0' && t->apids[0] <= '9') {
-        sid->apids = t->apids;
-        t->apids = (char *)sid->apids.c_str();
-    }
-    if (t->dpids && t->dpids[0] >= '0' && t->dpids[0] <= '9') {
-        sid->dpids = t->dpids;
-        t->dpids = (char *)sid->dpids.c_str();
-    }
-    if (t->pids && t->pids[0] >= '0' && t->pids[0] <= '9') {
-        sid->pids = t->pids;
-        t->pids = (char *)sid->pids.c_str();
-    }
-
-    if (t->x_pmt && t->x_pmt[0] >= '0' && t->x_pmt[0] <= '9') {
-        sid->x_pmt = t->x_pmt;
-        t->x_pmt = (char *)sid->x_pmt.c_str();
-    }
-
-    if (!t->apids)
-        t->apids = sid->tp.apids;
-    if (!t->dpids)
-        t->dpids = sid->tp.dpids;
-    if (!t->pids)
-        t->pids = sid->tp.pids;
-    if (!t->x_pmt)
-        t->x_pmt = sid->tp.x_pmt;
 
     copy_dvb_parameters(t, &sid->tp);
 }
 
-streams *setup_stream(char *str, sockets *s) {
+streams *setup_stream(std::string_view str, sockets *s) {
     streams *sid;
-    char tmp_str[2000];
 
     transponder t;
-    safe_strncpy(tmp_str, str);
-    tmp_str[sizeof(tmp_str) - 1] = 0;
+    streams *exist_sid = (s->sid >= 0) ? get_sid(s->sid) : nullptr;
+    if (exist_sid) {
+        std::lock_guard<SMutex> lock(exist_sid->mutex);
+        t = exist_sid->tp;
+    }
     detect_dvb_parameters(str, &t);
     LOG("Setup stream sid %d parameters, sock_id %d, handle %d", s->sid, s->id,
         s->sock);
-    if (!get_sid(s->sid)) // create the stream
+    if (!exist_sid) // create the stream
     {
         int s_id = streams_add();
         if (!(sid = get_sid(s_id)))
@@ -222,12 +200,17 @@ streams *setup_stream(char *str, sockets *s) {
     std::lock_guard<SMutex> lock(sid->mutex);
     set_stream_parameters(s->sid, &t);
     sid->do_play = 0;
+    sid->rtsp_error.clear();
 
     if (sid->adapter >= 0 &&
         !strncasecmp((const char *)s->buf, "SETUP", 5)) // SETUP after PLAY
     {
         int ad = sid->adapter;
-        if (!strstr(tmp_str, "addpids") && !strstr(tmp_str, "delpids")) {
+        // Keep the adapter when only the PIDs change on the same mux
+        bool same_mux = !compare_tunning_parameters(ad, &sid->tp) &&
+                        fe_pin_matches_adapter(ad, &sid->tp);
+        if (str.find("addpids") == std::string_view::npos &&
+            str.find("delpids") == std::string_view::npos && !same_mux) {
             close_adapter_for_stream(sid->sid, ad, 0);
             sid->adapter = -1;
         }
@@ -240,6 +223,8 @@ int start_play(streams *sid, sockets *s) {
     int a_id;
     adapter *ad;
     std::lock_guard<SMutex> lock(sid->mutex);
+    // Drop any previous failure body so errors never echo stale text.
+    sid->rtsp_error.clear();
 
     if (sid->type == 0 && s->type == TYPE_HTTP) {
         sid->type = STREAM_HTTP;
@@ -261,8 +246,8 @@ int start_play(streams *sid, sockets *s) {
 
     LOG("Play for stream sid %d, type %d, rsock %d, adapter %d, sock_id %d, "
         "rsock_id %d, handle %d",
-        s->sid, sid->type, sid->rsock, sid->adapter, s->id, sid->rsock_id,
-        s->sock);
+        s->sid, sid->type, sid->rsock, sid->adapter.load(), s->id,
+        sid->rsock_id, s->sock);
     ad = get_adapter(sid->adapter);
 
     if (compare_tunning_parameters(
@@ -285,9 +270,10 @@ int start_play(streams *sid, sockets *s) {
          ad->master_sid !=
              sid->sid)) // associate the adapter only at play (not at setup)
     {
-        if (sid->tp.sys == 0 &&
-            sid->tp.freq == 0) // play streams with no real parameters ==>
-                               // sending empty packets to the dest
+        if (sid->tp.sys.value_or(SYS_UNDEFINED) == SYS_UNDEFINED &&
+            sid->tp.freq.value_or(0) ==
+                0) // play streams with no real parameters ==>
+                   // sending empty packets to the dest
         {
             sid->do_play = 1;
             LOG_AND_RETURN(
@@ -300,13 +286,27 @@ int start_play(streams *sid, sockets *s) {
         }
         a_id = get_free_adapter(&sid->tp);
         LOG("Got adapter %d on sid %d socket %d", a_id, sid->sid, s->id);
-        if (a_id < 0)
-            return -404;
+        if (a_id < 0) {
+            std::string oor = out_of_range_attrs(&sid->tp);
+            if (!oor.empty()) {
+                sid->rtsp_error = "Out-of-Range: " + oor;
+                return -403;
+            }
+            sid->rtsp_error = "No-More: frontends";
+            return -503;
+        }
         sid->adapter = a_id;
         set_adapter_for_stream(sid->sid, a_id);
     }
-    if (set_adapter_parameters(sid->adapter, s->sid, &sid->tp) < 0)
-        return -404;
+    int par = set_adapter_parameters(sid->adapter, s->sid, &sid->tp);
+    if (par == -2) {
+        sid->rtsp_error = "No-More: frontends";
+        return -503;
+    }
+    if (par < 0) {
+        sid->rtsp_error = "No-More: pids";
+        return -503;
+    }
 
     if (get_socket_thread(sid->st_sock) == get_tid()) {
         ad = get_adapter(sid->adapter);
@@ -316,14 +316,14 @@ int start_play(streams *sid, sockets *s) {
         if (ad)
             set_socket_thread(sid->st_sock, get_socket_thread(ad->sock));
     }
-    //  flush the sockets buffer if no pid was requested
-    if (!sid->tp.apids && sid->tp.pids &&
-        (!sid->tp.pids[0] || !strcmp(sid->tp.pids, "0")))
+    bool pids_empty_or_zero =
+        sid->tp.pids.empty() ||
+        (sid->tp.pids.size() == 1 && sid->tp.pids.contains(0));
+    if (pids_empty_or_zero)
         s->flush_enqued_data = 1;
     sid->do_play = 1;
     if (s->type != TYPE_HTTP)
         sid->start_streaming = 0;
-    sid->tp.apids = sid->tp.dpids = sid->tp.pids = sid->tp.x_pmt = NULL;
 
     ad = get_adapter(sid->adapter);
     if (ad && ad->do_tune)
@@ -335,89 +335,119 @@ int start_play(streams *sid, sockets *s) {
 int close_stream_for_socket(sockets *s) {
     streams *sid = get_sid(s->sid);
     LOG("%s: start close_stream_for_socket for id %d %p", __FUNCTION__, s->sid,
-        sid);
+        static_cast<void *>(sid));
     if (sid)
         sid->timeout = 1;
     return 0;
 }
 
 int close_stream(int i) {
-    int ad;
-    streams *sid;
-    std::lock_guard<SMutex> lock(st_mutex);
     LOG("closing stream %d", i);
-    if (i < 0 || i >= MAX_STREAMS || !st[i] || !st[i]->enabled) {
+    if (i < 0 || i >= MAX_STREAMS)
         return 0;
+
+    streams *sid = streams_pool[static_cast<size_t>(i)];
+    if (!sid)
+        return 0;
+    int ad, rsock_id, type, rtcp_sock, rtcp, st_sock, rsock;
+    [[maybe_unused]] int srt_sock; // only read when SRT is enabled
+    { // Disable under own lock; never hold it across adapter calls.
+        std::lock_guard<SMutex> lock(sid->mutex);
+        if (!sid->enabled)
+            return 0;
+        sid->enabled = 0;
+        ad = sid->adapter;
+        rsock_id = sid->rsock_id;
+        type = sid->type;
+        srt_sock = sid->srt_sock;
+        rtcp_sock = sid->rtcp_sock;
+        rtcp = sid->rtcp;
+        st_sock = sid->st_sock;
+        rsock = sid->rsock;
     }
 
-    sid = st[i];
-    std::lock_guard<SMutex> lock2(st[i]->mutex);
-    sockets_set_flush_enqued_data(sid->rsock_id);
-    sid->enabled = 0;
-    sid->start_streaming = 0;
-    sid->timeout = 0;
-    ad = sid->adapter;
-    sid->adapter = -1;
-    if (sid->type == STREAM_RTSP_UDP && sid->rsock_id > 0) {
-        LOG("Closing RTP sock %d handle %d", sid->rsock_id, sid->rsock);
-        sockets_force_close(sid->rsock_id);
+    // Detach the sockets before the poller threads start deleting them
+    sockets_del_for_sid(i);
+
+    sockets_set_flush_enqued_data(rsock_id);
+    if (type == STREAM_RTSP_UDP && rsock_id > 0) {
+        LOG("Closing RTP sock %d handle %d", rsock_id, rsock);
+        sockets_force_close(rsock_id);
     }
 #ifndef DISABLE_SRT
-    if (sid->type == STREAM_RTSP_SRT && sid->srt_sock > 0) {
-        srt_pending_return(sid->srt_sock, sid->srt_streamid);
-        sid->srt_sock = -1;
-    }
+    if (type == STREAM_RTSP_SRT && srt_sock > 0)
+        srt_pending_return(srt_sock, sid->srt_streamid);
 #endif
-    sid->rsock = -1;
 
-    if (sid->rtcp_sock > 0 || sid->rtcp > 0) {
-        LOG("Closing RTCP sock %d handle %d", sid->rtcp_sock, sid->rtcp);
-        sockets_force_close(sid->rtcp_sock);
-        sid->rtcp_sock = -1;
-        sid->rtcp = -1;
+    if (rtcp_sock > 0 || rtcp > 0) {
+        LOG("Closing RTCP sock %d handle %d", rtcp_sock, rtcp);
+        sockets_force_close(rtcp_sock);
     }
 
-    if (sid->st_sock > 0) {
-        sockets_force_close(sid->st_sock);
-        sid->st_sock = -1;
-    }
+    if (st_sock > 0)
+        sockets_force_close(st_sock);
 
     if (ad >= 0)
         close_adapter_for_stream(i, ad, 1);
 
-    sockets_del_for_sid(i);
+    // Exclusive now (disabled, unclaimable): cleanup needs no lock.
+    sid->adapter = -1;
+    sid->start_streaming = 0;
+    sid->timeout = 0;
+    sid->rsock = -1;
+    sid->srt_sock = -1;
+    sid->rtcp_sock = -1;
+    sid->rtcp = -1;
+    sid->st_sock = -1;
+    sid->allocated = false;
 
     LOG("closed stream %d", i);
     return 0;
 }
 
-static int decode_transport_srt(sockets *s, streams *sid, char *arg) {
+static int decode_transport_srt([[maybe_unused]] streams *sid,
+                                [[maybe_unused]] std::string_view arg) {
 #ifndef DISABLE_SRT
     if (!srt_listener_is_init())
         LOG_AND_RETURN(-1, "SRT listener not initialized");
     // Parse streamid from Transport header: RTP/AVP/SRT;srt_streamid=<id>
     std::string transport_str(arg);
-    sid->srt_streamid.clear();
+    std::string streamid;
     auto pos = transport_str.find("srt_streamid=");
     if (pos != std::string::npos) {
-        auto val_start = pos + 13; // strlen("str_streamid=")
+        auto val_start = pos + 13; // strlen("srt_streamid=")
         auto val_end = transport_str.find(';', val_start);
-        sid->srt_streamid = transport_str.substr(
-            val_start, val_end == std::string::npos ? std::string::npos
-                                                    : val_end - val_start);
+        streamid = transport_str.substr(val_start, val_end == std::string::npos
+                                                       ? std::string::npos
+                                                       : val_end - val_start);
     }
-    if (sid->srt_streamid.empty())
+    if (streamid.empty())
         LOG_AND_RETURN(-1, "SRT transport missing srt_streamid= parameter");
 
     sid->type = STREAM_RTSP_SRT;
 
+    // Re-PLAY with the same transport: the pending entry was consumed by
+    // the first PLAY, so reuse the attached socket while it is connected.
+    if (sid->srt_streamid == streamid &&
+        srt_socket_is_connected(sid->srt_sock)) {
+        LOG("SRT stream setup for sid %d, srt_streamid='%s', srt_sock=%d "
+            "(reused)",
+            sid->sid, streamid.c_str(), sid->srt_sock);
+        return 0;
+    }
+
     // Try to take SRT socket from pending map (may have been queued by accept)
-    SRTSOCKET srt_sock = srt_pending_take(sid->srt_streamid);
+    SRTSOCKET srt_sock = srt_pending_take(streamid);
     if (srt_sock == SRT_INVALID_SOCK)
         LOG_AND_RETURN(
             -1, "Failed finding pending SRT socket for sid %d, srt_streamid %s",
-            sid->sid, sid->srt_streamid.c_str());
+            sid->sid, streamid.c_str());
 
+    // Replacing the transport: hand the previous socket back to the pool
+    // (closes it when no longer connected) instead of leaking it.
+    if (sid->srt_sock > 0 && sid->srt_sock != srt_sock)
+        srt_pending_return(sid->srt_sock, sid->srt_streamid);
+    sid->srt_streamid = streamid;
     sid->srt_sock = srt_sock;
     LOG("SRT stream setup for sid %d, srt_streamid='%s', srt_sock=%d "
         "(from pending)",
@@ -429,29 +459,41 @@ static int decode_transport_srt(sockets *s, streams *sid, char *arg) {
 #endif
 }
 
-int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
-    char *arg2[10];
-    int l;
+// True when both numeric addresses parse as the same IP family.
+static bool same_ip_family(const char *first, const char *second) {
+    struct in_addr a4, b4;
+    bool a_is_4 = inet_pton(AF_INET, first, &a4) == 1;
+    if (a_is_4 != (inet_pton(AF_INET, second, &b4) == 1))
+        return false;
+    if (a_is_4)
+        return true;
+    struct in6_addr a6, b6;
+    return inet_pton(AF_INET6, first, &a6) == 1 &&
+           inet_pton(AF_INET6, second, &b6) == 1;
+}
+
+int decode_transport(sockets *s, std::string_view arg, char *default_rtp,
+                     int start_rtp) {
     char ra[50];
     rtp_prop p;
     streams *sid = get_sid(s->sid);
-    streams *sid2;
     if (!sid) {
-        LOG("Error: No stream to set transport to, sock_id %d, arg %s ", s->id,
-            arg);
+        LOG("Error: No stream to set transport to, sock_id %d, arg %.*s ",
+            s->id, !arg.empty() ? (int)arg.size() : 4,
+            !arg.empty() ? arg.data() : "NULL");
         return -1;
     }
-    std::lock_guard<SMutex> lock(sid->mutex);
-    l = 0;
-    if (arg) {
-        if (strstr(arg, "RTP/AVP/SRT")) {
-            LOG("Assuming SRT transport for stream sid %d, arg %s", sid->sid,
-                arg);
-            return decode_transport_srt(s, sid, arg);
+    std::unique_lock<SMutex> lock(sid->mutex);
+    memset(&p, 0, sizeof(p));
+    if (!arg.empty()) {
+        if (arg.contains("RTP/AVP/SRT")) {
+            LOG("Assuming SRT transport for stream sid %d, arg %.*s", sid->sid,
+                (int)arg.size(), arg.data());
+            return decode_transport_srt(sid, arg);
         }
-        if (strstr(arg, "RTP/AVP/TCP")) {
-            LOG("Assuming RTSP over TCP for stream sid %d, arg %s", sid->sid,
-                arg);
+        if (arg.contains("RTP/AVP/TCP")) {
+            LOG("Assuming RTSP over TCP for stream sid %d, arg %.*s", sid->sid,
+                (int)arg.size(), arg.data());
             sid->type = STREAM_RTSP_TCP;
             sid->rsock = s->sock;
             sid->rsock_id = s->id;
@@ -463,24 +505,24 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
             return 0;
         }
 
-        l = split(arg2, arg, ARRAY_SIZE(arg2), ';');
-    }
-    //      LOG("arg2 %s %s %s",arg2[0],arg2[1],arg2[2]);
-    memset(&p, 0, sizeof(p));
-    while (l > 0) {
-        l--;
-        if (strcmp("multicast", arg2[l]) == 0)
-            p.type = TYPE_MCAST;
-        if (strcmp("unicast", arg2[l]) == 0)
-            p.type = TYPE_UNICAST;
-        if (strncmp("ttl=", arg2[l], 4) == 0)
-            p.ttl = atoi(arg2[l] + 4);
-        if (strncmp("client_port=", arg2[l], 12) == 0)
-            p.port = atoi(arg2[l] + 12);
-        if (strncmp("port=", arg2[l], 5) == 0)
-            p.port = atoi(arg2[l] + 5);
-        if (strncmp("destination=", arg2[l], 12) == 0)
-            safe_strncpy(p.dest, arg2[l] + 12);
+        auto arg2 = split(arg, ';');
+        for (auto it = arg2.rbegin(); it != arg2.rend(); ++it) {
+            const auto &token = *it;
+            if (token == "multicast")
+                p.type = TYPE_MCAST;
+            if (token == "unicast")
+                p.type = TYPE_UNICAST;
+            if (token.size() >= 4 && token.substr(0, 4) == "ttl=")
+                p.ttl = parse_int(token.substr(4));
+            if (token.size() >= 12 && token.substr(0, 12) == "client_port=")
+                p.port = parse_int(token.substr(12));
+            if (token.size() >= 5 && token.substr(0, 5) == "port=")
+                p.port = parse_int(token.substr(5));
+            if (token.size() >= 12 && token.substr(0, 12) == "destination=") {
+                std::string dest_str(token.substr(12));
+                safe_strncpy(p.dest, dest_str.c_str());
+            }
+        }
     }
     if (default_rtp)
         safe_strncpy(p.dest, default_rtp);
@@ -509,17 +551,36 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
                     "to %s:%d "
                     "- sid = %d type = %d, closing %d",
                     oldhost, oldport, sid->sid, sid->type, sid->rsock);
-                sockets_del(sid->rsock_id);
+                int old_rsock_id = sid->rsock_id;
                 sid->rsock = -1;
                 sid->rsock_id = -1;
                 sid->type = 0;
+                // The demux thread locks the RTP socket before the stream, so
+                // delete the old socket with the stream unlocked.
+                lock.unlock();
+                sockets_del(old_rsock_id);
+                lock.lock();
+                if (!sid->enabled)
+                    LOG_AND_RETURN(-1,
+                                   "stream %d closed while changing transport",
+                                   sid->sid);
             }
         }
     }
 
     if (sid->type == 0) {
-        int i;
         USockAddr sa;
+        char src_ip[MAX_HOST] = "";
+        // Unicast keeps --bind; multicast keeps the old path.
+        char *rtp_src = bind_dev_ip();
+        if (p.type != TYPE_MCAST && opts.bind)
+            rtp_src = opts.bind;
+        // Prefer RTSP-local over --bind: equal when --bind is specific,
+        // better for ANY/hostname, and fixes the no-flags case.
+        if (p.type != TYPE_MCAST && s->sock >= 0 &&
+            strcmp(get_sock_shost(s->sock, src_ip, sizeof(src_ip)), "none") &&
+            same_ip_family(src_ip, p.dest))
+            rtp_src = src_ip;
 
         sid->type = STREAM_RTSP_UDP;
         if (sid->rtcp_sock > 0 || sid->rtcp) {
@@ -529,15 +590,15 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
         }
 
         if ((sid->rsock =
-                 udp_bind_connect(NULL, opts.start_rtp + (sid->sid * 2), p.dest,
-                                  p.port, &sid->sa)) < 0)
+                 udp_bind_connect(rtp_src, opts.start_rtp + (sid->sid * 2),
+                                  p.dest, p.port, &sid->sa)) < 0)
             LOG_AND_RETURN(-1,
                            "decode_transport failed: UDP connection on rtp "
                            "port to %s:%d failed",
                            p.dest, p.port);
 
         if ((sid->rsock_id =
-                 sockets_add(sid->rsock, &sid->sa, sid->sid, TYPE_UDP, NULL,
+                 sockets_add(sid->rsock, &sid->sa, sid->sid, TYPE_RTP, NULL,
                              (socket_action)close_stream_for_socket, NULL)) < 0)
             LOG_AND_RETURN(-1, "RTP sockets_add failed");
 
@@ -546,7 +607,7 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
         set_socket_dscp(sid->rsock, IPTOS_DSCP_EF, 7);
 
         if ((sid->rtcp =
-                 udp_bind_connect(NULL, opts.start_rtp + (sid->sid * 2) + 1,
+                 udp_bind_connect(rtp_src, opts.start_rtp + (sid->sid * 2) + 1,
                                   p.dest, p.port + 1, &sa)) < 1)
             LOG_AND_RETURN(
                 -1,
@@ -562,8 +623,8 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
                                           NULL)) < 0) // read rtcp
             LOG_AND_RETURN(-1, "RTCP sockets_add failed");
 
-        for (i = 0; i < MAX_STREAMS; i++)
-            if ((sid2 = get_sid_nw(i)) && i != sid->sid &&
+        for (streams *sid2 : streams_pool)
+            if (sid2->id != sid->sid &&
                 get_sockaddr_port(sid2->sa) == get_sockaddr_port(sid->sa)) {
                 char h1[100], h2[100];
                 get_sockaddr_host(sid->sa, h1, sizeof(h1));
@@ -573,8 +634,9 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
                         "%d: "
                         "sid %d -> "
                         "%s:%d, aid: %d",
-                        sid->sid, i, p.dest, p.port, sid2->adapter);
-                    close_stream(i);
+                        sid->sid, sid2->id, p.dest, p.port,
+                        sid2->adapter.load());
+                    close_stream(sid2->id);
                 }
             }
     }
@@ -583,67 +645,73 @@ int decode_transport(sockets *s, char *arg, char *default_rtp, int start_rtp) {
 }
 
 int streams_add() {
-    int i;
-    streams *ss;
-    std::lock_guard<SMutex> lock(st_mutex);
-    i = find_new_id((void **)st, MAX_STREAMS);
-    if (i == -1)
+    streams *ss = streams_pool.obtain();
+    if (!ss)
         LOG_AND_RETURN(-1, "streams_add failed");
-    if (!st[i])
-        st[i] = new streams();
-
-    ss = st[i];
-    std::lock_guard<SMutex> lock2(ss->mutex);
-    ss->enabled = 1;
-    ss->adapter = -1;
+    int i = ss->id;
+    std::lock_guard<SMutex> lock(ss->mutex);
     ss->sid = i;
+    ss->adapter = -1;
+    ss->rtsp_error.clear();
     ss->rsock = -1;
     ss->rsock_id = -1;
     ss->type = 0;
     ss->do_play = 0;
     ss->sp = ss->sb = 0;
-    init_dvb_parameters(&ss->tp);
+    ss->tp.clear();
     ss->useragent[0] = 0;
     ss->len = 0;
     ss->st_sock = -1;
     ss->srt_sock = SRT_INVALID_SOCK;
-    //	ss->seq = 0; // set the sequence to 0 for testing purposes - it
-    // should
-    // be random
     /* coverity[DC.WEAK_CRYPTO] */
-    ss->ssrc = random();
+    ss->ssrc = static_cast<int>(random());
     ss->timeout = opts.timeout_sec;
-    ss->wtime = ss->rtcp_wtime = getTick();
+    ss->seq = 0;
+    ss->wtime = ss->rtcp_wtime = ss->rtime = getTick();
+    ss->enabled = 1;
 
     return i;
+}
+
+int streams_full() {
+    // Iteration covers the live range; unpublished slots count as free.
+    if (streams_pool.size() < MAX_STREAMS)
+        return 0;
+    size_t n = std::min(streams_pool.size(), streams_pool.capacity());
+    for (size_t index = 0; index < n; ++index) {
+        streams *sid = streams_pool[index];
+        if (!sid || !sid->enabled)
+            return 0;
+    }
+    return 1;
 }
 
 int
 // close all streams for adapter, excepting except
 close_streams_for_adapter(int ad, int except) {
-    int i;
-    streams *sid;
     if (ad < 0)
         return 0;
-    for (i = 0; i < MAX_STREAMS; i++)
-        if ((sid = get_sid_nw(i)) && sid->adapter == ad)
-            if (except < 0 || except != i)
-                close_stream(i);
+    for (streams *sid : streams_pool)
+        if (sid->adapter == ad)
+            if (except < 0 || except != sid->id)
+                close_stream(sid->id);
     return 0;
 }
 
-int64_t tbw, bw, bwtt, bw_dmx, buffered_bytes, dropped_bytes;
-uint32_t reads, writes, failed_writes;
-int64_t nsecs;
+// Counted by the stream and adapter threads, read by calculate_bw()
+std::atomic<int64_t> bw, bw_dmx, buffered_bytes, dropped_bytes, nsecs;
+std::atomic<uint32_t> reads, writes, failed_writes;
+int64_t tbw, bwtt;
 
 int64_t c_tbw, c_bw, c_bw_dmx, c_buffered, c_tt, c_dropped, c_ns_read;
 uint32_t c_reads, c_writes, c_failed_writes;
 
 uint64_t last_sd;
 
-int enqueue_rtp_header(streams *sid, struct iovec *iov, int liov,
-                       int iiov_rtp_header, char *rtp_buf) {
-    int i, total_len = 0, len = 0;
+size_t enqueue_rtp_header(streams *sid, struct iovec *iov, int liov,
+                          int iiov_rtp_header, char *rtp_buf) {
+    int i;
+    size_t total_len = 0, len = 0;
     struct timespec ts;
     uint32_t timestamp;
 
@@ -651,11 +719,11 @@ int enqueue_rtp_header(streams *sid, struct iovec *iov, int liov,
         total_len += iov[i].iov_len;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    timestamp =
+    timestamp = static_cast<uint32_t>(
         (uint32_t)(90000 *
                    ((ts.tv_sec * 1000000ll + ts.tv_nsec / 1000) / 1000000ll)) +
         (9 * ((ts.tv_sec * 1000000ll + ts.tv_nsec / 1000) % 1000000ll)) /
-            100; // 90 kHz Clock
+            100); // 90 kHz Clock
 
     if (sid->type == STREAM_RTSP_TCP) {
         rtp_buf[0] = 0x24;
@@ -665,20 +733,21 @@ int enqueue_rtp_header(streams *sid, struct iovec *iov, int liov,
     }
 
     copy16(rtp_buf, len + 0, (uint32_t)0x8021);
-    copy16(rtp_buf, len + 2, sid->seq);
+    uint16_t seq = sid->seq; // one read: copy16() evaluates its value twice
+    copy16(rtp_buf, len + 2, seq);
     copy32(rtp_buf, len + 4, timestamp);
     copy32(rtp_buf, len + 8, sid->ssrc);
     len += 12;
     iov[iiov_rtp_header].iov_base = rtp_buf;
     iov[iiov_rtp_header].iov_len = len;
-    sid->seq = (sid->seq + 1) & 0xFFFF; // rollover
+    sid->seq = (seq + 1) & 0xFFFF; // rollover
 
     return len;
 }
 
 int send_rtcp(int s_id, int64_t ctime) {
-    int len, rv = 0;
-    int total_len = 0;
+    int rv = 0;
+    size_t len, total_len = 0;
     char dad[1000];
     char ra[50];
     unsigned char rtcp_buf[1600];
@@ -694,8 +763,8 @@ int send_rtcp(int s_id, int64_t ctime) {
     ntp = (((unsigned long long)tv.tv_sec + 2208988800ULL) << 32) |
           (((unsigned long long)tv.tv_usec << 32) / 1000000ULL);
 
-    char *a = describe_adapter(s_id, sid->adapter, dad, sizeof(dad));
-    unsigned int la = strlen(a);
+    char *description = describe_adapter(s_id, sid->adapter, dad, sizeof(dad));
+    size_t la = strlen(description);
     if (la > sizeof(rtcp_buf) - 78)
         la = sizeof(rtcp_buf) - 80;
     len = la + 16;
@@ -742,7 +811,8 @@ int send_rtcp(int s_id, int64_t ctime) {
     rtcp[64] = 0;
     rtcp[65] = 0;
     copy16(rtcp, 66, la);
-    memcpy(rtcp + 68, a, la + 4);
+    memcpy(rtcp + 68, description, la);
+    memset(rtcp + 68 + la, 0, 4); // padding to the next 32-bit word
     total_len = len + 52;
     if (sid->type == STREAM_RTSP_UDP)
         rv = sockets_write(sid->rtcp_sock, rtcp, total_len);
@@ -755,7 +825,7 @@ int send_rtcp(int s_id, int64_t ctime) {
     }
 
     sid->rtcp_wtime = ctime;
-    DEBUGM("%s: sent %d bytes for sid %d, handle %d seq %d => %s:%d",
+    DEBUGM("%s: sent %zu bytes for sid %d, handle %d seq %d => %s:%d",
            __FUNCTION__, total_len, sid->sid, sid->rsock, sid->seq - 1,
            get_stream_rhost(sid->sid, ra, sizeof(ra)),
            get_stream_rport(sid->sid));
@@ -773,10 +843,11 @@ int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
     if (sid->type == STREAM_RTSP_SRT) {
         // Send raw TS data over SRT, chunked to max MAX_UDP_PACKET_SIZE bytes
         // (7 * 188)
-        for (int i = 0; i < iiov; i++) {
+        int srt_failed = 0;
+        for (int i = 0; i < iiov && !srt_failed; i++) {
             const char *data = (const char *)iov[i].iov_base;
-            int remaining = iov[i].iov_len;
-            while (remaining > 0) {
+            int remaining = static_cast<int>(iov[i].iov_len);
+            while (remaining > 0 && !srt_failed) {
                 int chunk = remaining > MAX_UDP_PACKET_SIZE
                                 ? MAX_UDP_PACKET_SIZE
                                 : remaining;
@@ -788,11 +859,17 @@ int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
                 } else {
                     LOG("SRT send failed for sid %d: %s", sid->sid,
                         srt_getlasterror_str());
-                    goto srt_done;
+                    sid->timeout = 1;
+                    srt_failed = 1;
                 }
             }
         }
-    srt_done:;
+        if (rv > 0) {
+            bw += rv;
+            writes++;
+        } else if (srt_failed) {
+            failed_writes++;
+        }
     } else
 #endif
     {
@@ -810,8 +887,8 @@ int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
 
     DEBUGM("%s: sent %d bytes for sid %d, handle %d, sock_id %d, seq %d => "
            "%s:%d",
-           __FUNCTION__, rv, sid->sid, sid->rsock, sid->rsock_id, sid->seq,
-           get_stream_rhost(sid->sid, ra, sizeof(ra)),
+           __FUNCTION__, rv, sid->sid, sid->rsock, sid->rsock_id,
+           sid->seq.load(), get_stream_rhost(sid->sid, ra, sizeof(ra)),
            get_stream_rport(sid->sid));
 
     sid->wtime = ctime;
@@ -819,7 +896,7 @@ int flush_stream(streams *sid, struct iovec *iov, int iiov, int64_t ctime) {
 
     if (rv > 0) {
         sid->sp++;
-        sid->sb += rv;
+        sid->sb += static_cast<uint32_t>(rv);
     }
     return rv;
 }
@@ -843,7 +920,7 @@ int check_new_transponder(adapter *ad, int rlen) {
                 LOG("Got the new transponder %04X %d, position %d, %jd ms "
                     "after tune",
                     tid, tid, i, getTick() - ad->tune_time);
-                memmove(ad->buf, ad->buf + i, rlen - i);
+                memmove(ad->buf, ad->buf + i, static_cast<size_t>(rlen - i));
                 return rlen - i;
             } else
                 LOGM("Got old transponder id %04X %d, position %d, %jd ms "
@@ -856,7 +933,7 @@ int check_new_transponder(adapter *ad, int rlen) {
 
 int check_cc(adapter *ad) {
     int i;
-    char cc, cc_before;
+    int cc, cc_before;
     SPid *p;
     int pid;
     int packet_no_sid = 0;
@@ -896,9 +973,6 @@ int check_cc(adapter *ad) {
             else
                 p->cc = (p->cc + 1) % 16;
 
-            //	if(b[1] ==0x40 && b[2]==0) LOG("PAT TID = %d", b[8] *
-            // 256 +
-            // b[9]);
             if (p->cc != cc) {
                 LOG("PID Continuity error (adapter %d, pos %d): pid: %03d, "
                     "Expected "
@@ -941,7 +1015,7 @@ int check_cc(adapter *ad) {
 
 void check_cc2(adapter *ad) {
     int i;
-    char cc, cc_before;
+    int cc, cc_before;
     SPid *p;
     int pid;
     unsigned char *b;
@@ -988,18 +1062,17 @@ void check_cc2(adapter *ad) {
     }
 }
 
-// Locks the used structs in order to avoid race conditions (sockets ->
-// stream
-// -> adapter) Requires the adapter lock to not be held before calling
+// Locks used structs in order (sockets -> stream -> adapter) to
+// avoid races. Requires the adapter lock not held on entry.
 int process_packets_for_stream(streams *sid, adapter *ad) {
     int i, st_id = sid->sid;
     SPid *p;
     uint8_t *b;
-    int max_iov = TCP_MAX_IOV;
+    constexpr int max_iov = TCP_MAX_IOV;
     char pids[8193];
     struct iovec iov[max_iov + 1];
     char rtp_buf[16 * (max_iov + 1)];
-    int rtp_pos = 0;
+    size_t rtp_pos = 0;
     int iiov = 1;
     int last_rtp_header = 0;
     int64_t rtime = ad->rtime;
@@ -1107,15 +1180,24 @@ int process_packets_for_stream(streams *sid, adapter *ad) {
     if ((sid->type == STREAM_RTSP_UDP || sid->type == STREAM_RTSP_TCP))
         enqueue_rtp_header(sid, iov, iiov, last_rtp_header, rtp_buf + rtp_pos);
 
-    LOGM("Processing done sid %d at pos %d, rtp header %d, rtp_pos %d, "
+    LOGM("Processing done sid %d at pos %d, rtp header %d, rtp_pos %zu, "
          "total_len "
          "%d, rlen %d",
          st_id, iiov, last_rtp_header, rtp_pos, total_len, ad->rlen);
     flush_stream(sid, iov, iiov, rtime);
     return 0;
 }
+// tune() must not take the socket lock, so the flush it asks for happens
+// here, under the socket and the adapter lock
+static int drop_after_tune(adapter *ad, sockets *s) {
+    if (!ad->drop_buffer)
+        return 0;
+    ad->drop_buffer = 0;
+    s->rlen = 0;
+    return 1;
+}
+
 int process_dmx(sockets *s) {
-    int i;
     adapter *ad;
     int64_t stime;
     int rlen = s->rlen;
@@ -1130,6 +1212,8 @@ int process_dmx(sockets *s) {
         s->rlen = 0;
         return 0;
     }
+    if (drop_after_tune(ad, s))
+        return 0;
 
     int64_t ms_ago = s->rtime - ad->rtime;
     ad->rtime = s->rtime;
@@ -1153,9 +1237,9 @@ int process_dmx(sockets *s) {
 
     lock.unlock();
 
-    for (i = 0; i < MAX_STREAMS; i++)
-        if (st[i] && st[i]->enabled && st[i]->adapter == ad->id)
-            process_packets_for_stream(st[i], ad);
+    for (streams *sid : streams_pool)
+        if (sid->adapter == ad->id)
+            process_packets_for_stream(sid, ad);
 
     nsecs += getTickUs() - stime;
     reads++;
@@ -1170,7 +1254,7 @@ int process_dmx(sockets *s) {
 // after stream or adapter, avoid locking socket
 
 int read_dmx(sockets *s) {
-    static int cnt;
+    static thread_local int cnt;
     adapter *ad;
     int send = 0, force_send = 0;
     int threshold = opts.udp_threshold;
@@ -1190,6 +1274,11 @@ int read_dmx(sockets *s) {
         return 0;
     }
 
+    // tune() and other threads change these fields under the adapter lock;
+    // process_dmx() takes it again
+    std::unique_lock<SMutex> lock(ad->mutex);
+    if (drop_after_tune(ad, s))
+        return 0;
     threshold = ad->threshold;
 
     if (rtime - ad->rtime > threshold)
@@ -1241,6 +1330,7 @@ int read_dmx(sockets *s) {
         return 0;
 
     ad->flush = 0;
+    lock.unlock();
     process_dmx(s);
     return 0;
 }
@@ -1275,9 +1365,10 @@ int calculate_bw(sockets *s) {
                 "MB, ns/read %jd, r: %d, w: %d fw: %d, tt: %jd ms, memory "
                 "%jd "
                 "MB",
-                c_bw, c_bw_dmx, 1.0 * c_buffered / 1048576,
-                1.0 * c_dropped / 1048576, c_ns_read, c_reads, c_writes,
-                c_failed_writes, c_tt, get_allocated_memory() / 1048576);
+                c_bw, c_bw_dmx, 1.0 * static_cast<double>(c_buffered) / 1048576,
+                1.0 * static_cast<double>(c_dropped) / 1048576, c_ns_read,
+                c_reads, c_writes, c_failed_writes, c_tt,
+                get_allocated_memory() / 1048576);
         }
         bw = 0;
         bw_dmx = 0;
@@ -1288,7 +1379,7 @@ int calculate_bw(sockets *s) {
         buffered_bytes = 0;
         dropped_bytes = 0;
     }
-    join_thread();
+    join_exited_threads();
     return 0;
 }
 
@@ -1302,9 +1393,18 @@ int stream_timeout(sockets *s) {
     ctime = getTick();
     s->rtime = ctime;
 
-    if ((sid = get_sid(s->sid)) && sid->type != STREAM_HTTP &&
-        sid->type != STREAM_RTSP_SRT) {
-        std::unique_lock<SMutex> lock(sid->mutex);
+    if (!(sid = get_sid(s->sid)))
+        return 0;
+
+    std::unique_lock<SMutex> lock(sid->mutex);
+    if (sid->timeout == 1) {
+        LOG("Stream forced close requested for sid %d", sid->sid);
+        lock.unlock();
+        close_stream(sid->sid);
+        return 0;
+    }
+
+    if (sid->type != STREAM_HTTP && sid->type != STREAM_RTSP_SRT) {
         rttime = sid->rtcp_wtime, rtime = sid->wtime;
 
         if (sid->do_play && ctime - rtime > 1000) {
@@ -1317,12 +1417,11 @@ int stream_timeout(sockets *s) {
         if (sid->do_play && ctime - rttime >= 200)
             send_rtcp(sid->sid, ctime);
         // check stream timeout, and allow 10s more to respond
-        if ((sid->timeout > 0 && (ctime - sid->rtime > sid->timeout + 10000)) ||
-            (sid->timeout == 1)) {
+        if (sid->timeout > 0 && (ctime - sid->rtime > sid->timeout + 10000)) {
             LOG("Stream timeout sid %d, closing (ctime %jd , sid->rtime "
                 "%jd, "
                 "sid->timeout %d)",
-                sid->sid, ctime, sid->rtime, sid->timeout);
+                sid->sid, ctime, sid->rtime.load(), sid->timeout);
 
             lock.unlock();
             close_stream(sid->sid); // do not lock before this
@@ -1333,28 +1432,15 @@ int stream_timeout(sockets *s) {
 }
 
 void dump_streams() {
-    int i;
     char ra[50];
-    streams *sid;
     if (!opts.log)
         return;
     LOG("Dumping streams:");
-    for (i = 0; i < MAX_STREAMS; i++)
-        if ((sid = get_sid_nw(i)))
-            LOG("%d|  a:%d rsock:%d type:%d play:%d remote:%s:%d", i,
-                sid->adapter, sid->rsock, sid->type, sid->do_play,
-                get_stream_rhost(sid->sid, ra, sizeof(ra)),
-                get_stream_rport(sid->sid));
-}
-
-void free_all_streams() {
-    int i;
-    std::lock_guard<SMutex> lock(st_mutex);
-    for (i = 0; i < MAX_STREAMS; i++) {
-        if (st[i])
-            delete st[i];
-        st[i] = NULL;
-    }
+    for (streams *sid : streams_pool)
+        LOG("%d|  a:%d rsock:%d type:%d play:%d remote:%s:%d", sid->id,
+            sid->adapter.load(), sid->rsock, sid->type, sid->do_play,
+            get_stream_rhost(sid->sid, ra, sizeof(ra)),
+            get_stream_rport(sid->sid));
 }
 
 int get_session_id(int i) {
@@ -1375,34 +1461,30 @@ void set_session_id(int i, int id) {
 }
 
 int fix_master_sid(int a_id) {
-    int i;
     adapter *ad;
-    streams *sid;
     ad = get_adapter(a_id);
 
     if (!ad || ad->master_sid != -1)
         return 0;
     if (ad->sid_cnt < 1)
         return 0;
-    for (i = 0; i < MAX_STREAMS; i++)
-        if ((sid = get_sid_nw(i)) && sid->adapter == a_id) {
+    for (streams *sid : streams_pool)
+        if (sid->adapter == a_id) {
             LOG("fix master_sid to %d for adapter %d", sid->sid, a_id);
-            ad->master_sid = i;
+            ad->master_sid = sid->id;
         }
     return 0;
 }
 
 int find_session_id(int id) {
-    int i;
-    streams *sid;
-    for (i = 0; i < MAX_STREAMS; i++)
-        if ((sid = get_sid_nw(i)) && sid->ssrc == id) {
+    for (streams *sid : streams_pool)
+        if (sid->ssrc == id) {
             sid->rtime = getTick();
             LOG("recovered session id from a closed connection, sid %d , "
                 "id: "
                 "%d",
-                i, id);
-            return i;
+                sid->id, id);
+            return sid->id;
         }
     return -1;
 }
@@ -1424,10 +1506,9 @@ int rtcp_confirm(sockets *s) {
 }
 
 int get_streams_for_adapter(int aid) {
-    int i, sa = 0;
-    streams *sid;
-    for (i = 0; i < MAX_STREAMS; i++)
-        if ((sid = get_sid_nw(i)) && sid->adapter == aid)
+    int sa = 0;
+    for (streams *sid : streams_pool)
+        if (sid->adapter == aid)
             sa++;
     return sa;
 }
@@ -1437,7 +1518,7 @@ char *get_stream_rhost(int s_id, char *dest, int ld) {
     dest[0] = 0;
     if (!sid)
         return dest;
-    return get_sockaddr_host(sid->sa, dest, ld);
+    return get_sockaddr_host(sid->sa, dest, static_cast<socklen_t>(ld));
 }
 
 int get_stream_rport(int s_id) {
@@ -1514,16 +1595,49 @@ int get_stream_buffered_size(int s_id) {
     sockets *s = get_sockets(sid->rsock_id);
     if (!s)
         return 0;
-    return fifo_used(&s->fifo);
+    return static_cast<int>(fifo_used(&s->fifo));
 }
+
+// Slot readers for the status API; a null slot reads as zero/empty.
+static int get_st_enabled(int i) {
+    if (i < 0 || i >= MAX_STREAMS)
+        return 0;
+    streams *sid = streams_pool[static_cast<size_t>(i)];
+    return sid ? sid->enabled.load() : 0;
+}
+
+static int get_st_play(int i) {
+    if (i < 0 || i >= MAX_STREAMS)
+        return 0;
+    streams *sid = streams_pool[static_cast<size_t>(i)];
+    return sid ? sid->do_play : 0;
+}
+
+static int get_st_adapter(int i) {
+    if (i < 0 || i >= MAX_STREAMS)
+        return 0;
+    streams *sid = streams_pool[static_cast<size_t>(i)];
+    return sid ? sid->adapter.load() : 0;
+}
+
+static char *get_st_useragent(int i, char *dest, int max_size) {
+    dest[0] = 0;
+    if (i < 0 || i >= MAX_STREAMS)
+        return dest;
+    streams *sid = streams_pool[static_cast<size_t>(i)];
+    if (sid)
+        _strncpy(dest, sid->useragent, max_size - 1);
+    return dest;
+}
+
 _symbols stream_sym[] = {
-    {"st_enabled", VAR_AARRAY_INT8, st, 1, MAX_STREAMS,
-     offsetof(streams, enabled)},
-    {"st_play", VAR_AARRAY_INT, st, 1, MAX_STREAMS, offsetof(streams, do_play)},
-    {"st_adapter", VAR_AARRAY_INT, st, 1, MAX_STREAMS,
-     offsetof(streams, adapter)},
-    {"st_useragent", VAR_AARRAY_STRING, st, 1, MAX_STREAMS,
-     offsetof(streams, useragent)},
+    {"st_enabled", VAR_FUNCTION_INT, (void *)&get_st_enabled, 0, MAX_STREAMS,
+     0},
+    {"st_play", VAR_FUNCTION_INT, (void *)&get_st_play, 0, MAX_STREAMS, 0},
+    {"st_adapter", VAR_FUNCTION_INT, (void *)&get_st_adapter, 0, MAX_STREAMS,
+     0},
+    {"st_useragent", VAR_FUNCTION_STRING, (void *)&get_st_useragent, 0,
+     MAX_STREAMS, 0},
     {"st_rhost", VAR_FUNCTION_STRING, (void *)&get_stream_rhost, 0, MAX_STREAMS,
      0},
     {"st_rport", VAR_FUNCTION_INT, (void *)&get_stream_rport, 0, MAX_STREAMS,

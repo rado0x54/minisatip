@@ -53,20 +53,26 @@ extern "C" {
 
 #define DEFAULT_LOG LOG_DVBCA
 
-void dvbcsa_bs_key_set_ecm(unsigned char ecm, const dvbcsa_cw_t cw,
-                           struct dvbcsa_bs_key_s *key) __attribute__((weak));
+// libdvbcsa is C: declare with C linkage or the weak ref never binds
+// to the C symbol when an ICAM libdvbcsa.so loads at run time.
+extern "C" void dvbcsa_bs_key_set_ecm(unsigned char ecm, const dvbcsa_cw_t cw,
+                                      struct dvbcsa_bs_key_s *key)
+    __attribute__((weak));
 void dvbcsa_create_key(SCW *cw) { cw->key = dvbcsa_bs_key_alloc(); }
 
 void dvbcsa_delete_key(SCW *cw) { dvbcsa_key_free((dvbcsa_key_s *)cw->key); }
 
-void dvbcsa_set_cw(SCW *cw, SPMT *pmt) {
-    unsigned char ecm = *(unsigned char *)cw->opaque;
+void dvbcsa_set_cw(SCW *cw, SPMT *) {
+    dvbcsa_bs_key_set((unsigned char *)cw->cw, (dvbcsa_bs_key_s *)cw->key);
+}
+
+void dvbcsa_set_cw_icam(SCW *cw, SPMT *) {
+    unsigned char ecm = cw->opaque ? *(unsigned char *)cw->opaque : 0;
     if (!dvbcsa_bs_key_set_ecm) {
         dvbcsa_bs_key_set((unsigned char *)cw->cw, (dvbcsa_bs_key_s *)cw->key);
-        if (ecm)
-            LOGL(1, "minisatip required libdvbcsa with ICAM support. Please "
-                    "see https://github.com/catalinii/minisatip/issues/1003 "
-                    "for more details");
+        LOGL(1, "minisatip required libdvbcsa with ICAM support. Please "
+                "see https://github.com/catalinii/minisatip/issues/1003 "
+                "for more details");
     } else {
         dvbcsa_bs_key_set_ecm(ecm, (unsigned char *)cw->cw,
                               (struct dvbcsa_bs_key_s *)cw->key);
@@ -84,8 +90,10 @@ void copy_batch(struct dvbcsa_bs_batch_s *d, SPMT_batch *s, int len) {
 }
 
 void dvbcsa_decrypt_stream(SCW *cw, SPMT_batch *batch, int batch_len) {
-    int batch_size = dvbcsa_bs_batch_size();
-    struct dvbcsa_bs_batch_s b[batch_size + 1];
+    const unsigned int n = dvbcsa_bs_batch_size();
+    std::vector<struct dvbcsa_bs_batch_s> bs(n + 1);
+    int batch_size = static_cast<int>(n);
+    struct dvbcsa_bs_batch_s *b = bs.data();
     int i;
     for (i = 0; i < batch_len; i += batch_size) {
         int len = batch_len - i;
@@ -104,4 +112,18 @@ SCW_op csa_op = {.algo = CA_ALGO_DVBCSA,
                  .stop_cw = NULL,
                  .decrypt_stream = (Decrypt_Stream)dvbcsa_decrypt_stream};
 
-void init_algo_csa() { register_algo(&csa_op); }
+SCW_op csa_icam_op = {.algo = CA_ALGO_DVBCSA_ICAM,
+                      .create_cw = (Create_CW)dvbcsa_create_key,
+                      .delete_cw = (Delete_CW)dvbcsa_delete_key,
+                      .set_cw = (Set_CW)dvbcsa_set_cw_icam,
+                      .stop_cw = NULL,
+                      .decrypt_stream = (Decrypt_Stream)dvbcsa_decrypt_stream};
+
+void init_algo_csa() {
+    register_algo(&csa_op);
+    if (dvbcsa_bs_key_set_ecm) {
+        register_algo(&csa_icam_op);
+    } else {
+        LOG("libdvbcsa does not support ICAM (dvbcsa_bs_key_set_ecm missing)");
+    }
+}

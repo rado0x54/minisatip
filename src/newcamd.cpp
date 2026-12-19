@@ -24,6 +24,8 @@
 #include "utils/logging/logging.h"
 #include "utils/ticks.h"
 
+#include <atomic>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +76,8 @@ typedef struct struct_newcamd_pending {
 typedef struct struct_newcamd_conn {
     int idx;
     int enabled;
-    int state;
+    // Written on the socket thread, read by the adapter threads' ECM path
+    std::atomic<int> state;
     int endpoint_idx;
     int sock_id;
     int fd;
@@ -87,8 +90,8 @@ typedef struct struct_newcamd_conn {
     // (set_login_key, set_session_key) and read by the AD0 thread inside
     // newcamd_send_msg. Ordering invariant: state advances to READY *after*
     // the session key is installed, and ECM filters that drive AD0 sends
-    // are only installed when state == READY (see ca_add_pmt). No lock
-    // required as long as that invariant holds.
+    // are only installed when state == READY (see ca_add_pmt). The atomic
+    // state store publishes the keys to the thread that reads READY.
     DES_key_schedule ks1, ks2;
     SNewcamdPending pending[MAX_NEWCAMD_PENDING];
     uint8_t rxbuf[NEWCAMD_MSG_SIZE * 2];
@@ -165,22 +168,24 @@ static int md5_crypt_phk(const char *pw, const char *salt, char *out,
         ep++;
     int sl = (int)(ep - sp);
     int pwl = (int)strlen(pw);
+    const size_t usl = static_cast<size_t>(sl);
+    const size_t upwl = static_cast<size_t>(pwl);
 
     MD5_CTX ctx, ctx1;
     MD5_Init(&ctx);
-    MD5_Update(&ctx, pw, pwl);
+    MD5_Update(&ctx, pw, upwl);
     MD5_Update(&ctx, magic, strlen(magic));
-    MD5_Update(&ctx, sp, sl);
+    MD5_Update(&ctx, sp, usl);
 
     MD5_Init(&ctx1);
-    MD5_Update(&ctx1, pw, pwl);
-    MD5_Update(&ctx1, sp, sl);
-    MD5_Update(&ctx1, pw, pwl);
+    MD5_Update(&ctx1, pw, upwl);
+    MD5_Update(&ctx1, sp, usl);
+    MD5_Update(&ctx1, pw, upwl);
     unsigned char final_md[16];
     MD5_Final(final_md, &ctx1);
 
     for (int pl = pwl; pl > 0; pl -= 16)
-        MD5_Update(&ctx, final_md, pl > 16 ? 16 : pl);
+        MD5_Update(&ctx, final_md, static_cast<size_t>(pl > 16 ? 16 : pl));
     memset(final_md, 0, sizeof(final_md));
 
     for (int i = pwl; i; i >>= 1) {
@@ -194,38 +199,43 @@ static int md5_crypt_phk(const char *pw, const char *salt, char *out,
     for (int i = 0; i < 1000; i++) {
         MD5_Init(&ctx1);
         if (i & 1)
-            MD5_Update(&ctx1, pw, pwl);
+            MD5_Update(&ctx1, pw, upwl);
         else
             MD5_Update(&ctx1, final_md, 16);
         if (i % 3)
-            MD5_Update(&ctx1, sp, sl);
+            MD5_Update(&ctx1, sp, usl);
         if (i % 7)
-            MD5_Update(&ctx1, pw, pwl);
+            MD5_Update(&ctx1, pw, upwl);
         if (i & 1)
             MD5_Update(&ctx1, final_md, 16);
         else
-            MD5_Update(&ctx1, pw, pwl);
+            MD5_Update(&ctx1, pw, upwl);
         MD5_Final(final_md, &ctx1);
     }
 
-    int n = snprintf(out, out_len, "$1$%.*s$", sl, sp);
+    int n = snprintf(out, static_cast<size_t>(out_len), "$1$%.*s$", sl, sp);
     if (n < 0 || n + 22 + 1 > out_len)
         return -1;
     char *p = out + n;
     unsigned long l;
-    l = (final_md[0] << 16) | (final_md[6] << 8) | final_md[12];
+    l = static_cast<unsigned long>((final_md[0] << 16) |
+                                   (final_md[6] << 8) | final_md[12]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[1] << 16) | (final_md[7] << 8) | final_md[13];
+    l = static_cast<unsigned long>((final_md[1] << 16) |
+                                   (final_md[7] << 8) | final_md[13]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[2] << 16) | (final_md[8] << 8) | final_md[14];
+    l = static_cast<unsigned long>((final_md[2] << 16) |
+                                   (final_md[8] << 8) | final_md[14]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[3] << 16) | (final_md[9] << 8) | final_md[15];
+    l = static_cast<unsigned long>((final_md[3] << 16) |
+                                   (final_md[9] << 8) | final_md[15]);
     to64(p, l, 4);
     p += 4;
-    l = (final_md[4] << 16) | (final_md[10] << 8) | final_md[5];
+    l = static_cast<unsigned long>((final_md[4] << 16) |
+                                   (final_md[10] << 8) | final_md[5]);
     to64(p, l, 4);
     p += 4;
     l = final_md[11];
@@ -251,7 +261,7 @@ static void des_key_spread(uint8_t *spread, const uint8_t *normal) {
     spread[4] = ((normal[3] << 4) | (normal[4] >> 4)) & 0xfe;
     spread[5] = ((normal[4] << 3) | (normal[5] >> 5)) & 0xfe;
     spread[6] = ((normal[5] << 2) | (normal[6] >> 6)) & 0xfe;
-    spread[7] = normal[6] << 1;
+    spread[7] = static_cast<uint8_t>(normal[6] << 1);
     spread[8] = normal[7] & 0xfe;
     spread[9] = ((normal[7] << 7) | (normal[8] >> 1)) & 0xfe;
     spread[10] = ((normal[8] << 6) | (normal[9] >> 2)) & 0xfe;
@@ -259,7 +269,7 @@ static void des_key_spread(uint8_t *spread, const uint8_t *normal) {
     spread[12] = ((normal[10] << 4) | (normal[11] >> 4)) & 0xfe;
     spread[13] = ((normal[11] << 3) | (normal[12] >> 5)) & 0xfe;
     spread[14] = ((normal[12] << 2) | (normal[13] >> 6)) & 0xfe;
-    spread[15] = normal[13] << 1;
+    spread[15] = static_cast<uint8_t>(normal[13] << 1);
     set_odd_parity(spread);
 }
 
@@ -303,7 +313,7 @@ static int pad_and_checksum(uint8_t *data, int len) {
     if (len + npad + 1 >= NEWCAMD_MSG_SIZE - 8)
         return -1;
     DES_random_key(&pad);
-    memcpy(data + len, pad, npad);
+    memcpy(data + len, pad, static_cast<size_t>(npad));
     len += npad;
     data[len] = xor_sum(data + 2, len - 2);
     return len + 1;
@@ -319,20 +329,20 @@ static int newcamd_send_msg(SNewcamdConn *c, const uint8_t *payload,
         return -1;
 
     memset(&buf[2], 0, NEWCAMD_HDR_LEN + 2);
-    memcpy(&buf[NEWCAMD_HDR_LEN + 4], payload, payload_len);
-    buf[NEWCAMD_HDR_LEN + 4 + 1] =
-        (payload[1] & 0xF0) | (((payload_len - 3) >> 8) & 0x0F);
-    buf[NEWCAMD_HDR_LEN + 4 + 2] = (payload_len - 3) & 0xFF;
+    memcpy(&buf[NEWCAMD_HDR_LEN + 4], payload, static_cast<size_t>(payload_len));
+    buf[NEWCAMD_HDR_LEN + 4 + 1] = static_cast<uint8_t>(
+        (payload[1] & 0xF0) | (((payload_len - 3) >> 8) & 0x0F));
+    buf[NEWCAMD_HDR_LEN + 4 + 2] = static_cast<uint8_t>((payload_len - 3) & 0xFF);
 
     int total = payload_len + 4;
-    buf[4] = sid >> 8;
-    buf[5] = sid & 0xFF;
+    buf[4] = static_cast<uint8_t>(sid >> 8);
+    buf[5] = static_cast<uint8_t>(sid & 0xFF);
     total += NEWCAMD_HDR_LEN;
 
     if (use_msg_id) {
         c->msg_id++;
-        buf[2] = c->msg_id >> 8;
-        buf[3] = c->msg_id & 0xFF;
+        buf[2] = static_cast<uint8_t>(c->msg_id >> 8);
+        buf[3] = static_cast<uint8_t>(c->msg_id & 0xFF);
     }
 
     total = pad_and_checksum(buf, total);
@@ -344,11 +354,11 @@ static int newcamd_send_msg(SNewcamdConn *c, const uint8_t *payload,
     memcpy(buf + total, iv, sizeof(iv));
     DES_ede2_cbc_encrypt(buf + 2, buf + 2, total - 2, &c->ks1, &c->ks2,
                          (DES_cblock *)iv, DES_ENCRYPT);
-    total += sizeof(iv);
-    buf[0] = (total - 2) >> 8;
-    buf[1] = (total - 2) & 0xFF;
+    total += static_cast<int>(sizeof(iv));
+    buf[0] = static_cast<uint8_t>((total - 2) >> 8);
+    buf[1] = static_cast<uint8_t>((total - 2) & 0xFF);
 
-    int w = write(c->fd, buf, total);
+    ssize_t w = write(c->fd, buf, static_cast<size_t>(total));
     return (w == total) ? 0 : -1;
 }
 
@@ -382,8 +392,8 @@ static int newcamd_decrypt_in_place(SNewcamdConn *c, uint8_t *wirebuf,
     if (paylen > max_out || payload_off + paylen > enc_end)
         return -1;
     if (out_msg_id)
-        *out_msg_id = (wirebuf[2] << 8) | wirebuf[3];
-    memcpy(out_payload, wirebuf + payload_off, paylen);
+        *out_msg_id = static_cast<uint16_t>((wirebuf[2] << 8) | wirebuf[3]);
+    memcpy(out_payload, wirebuf + payload_off, static_cast<size_t>(paylen));
     return paylen;
 }
 
@@ -437,8 +447,8 @@ static void newcamd_send_login(SNewcamdConn *c) {
     buf[0] = MSG_CLIENT_2_SERVER_LOGIN;
     buf[1] = 0;
     buf[2] = (uint8_t)(userLen + passLen);
-    memcpy(&buf[3], e->user, userLen);
-    memcpy(&buf[3 + userLen], c->crypt_pw, passLen);
+    memcpy(&buf[3], e->user, static_cast<size_t>(userLen));
+    memcpy(&buf[3 + userLen], c->crypt_pw, static_cast<size_t>(passLen));
 
     c->msg_id = 0;
     int rc;
@@ -483,7 +493,7 @@ static void newcamd_handle_card_data(SNewcamdConn *c, const uint8_t *payload,
         newcamd_close_conn(c, "short card_data");
         return;
     }
-    uint16_t caid = ((uint16_t)payload[4] << 8) | payload[5];
+    uint16_t caid = static_cast<uint16_t>((payload[4] << 8) | payload[5]);
     if (caid == 0) {
         LOG("newcamd[%d]: CARD_DATA reports caid=0, rejecting", c->idx);
         newcamd_close_conn(c, "invalid caid");
@@ -533,7 +543,7 @@ static int newcamd_process_one(SNewcamdConn *c, uint8_t *wirebuf, int wirelen) {
         newcamd_decrypt_in_place(c, wirebuf, wirelen, payload, sizeof(payload),
                                   &msg_id);
     if (plen < 1) {
-        LOG("newcamd[%d]: decrypt failed (state=%d, wire=%d)", c->idx, c->state,
+        LOG("newcamd[%d]: decrypt failed (state=%d, wire=%d)", c->idx, c->state.load(),
             wirelen);
         newcamd_close_conn(c, "bad packet");
         return -1;
@@ -570,7 +580,8 @@ static int newcamd_process_one(SNewcamdConn *c, uint8_t *wirebuf, int wirelen) {
         }
         break;
     default:
-        LOG("newcamd[%d]: unexpected packet in state %d", c->idx, c->state);
+        LOG("newcamd[%d]: unexpected packet in state %d", c->idx,
+            c->state.load());
         break;
     }
     // Any close path inside the switch (login NAK, missing CARD_DATA,
@@ -649,7 +660,7 @@ static int newcamd_sock_reply(sockets *s) {
             return 0;
         uint8_t rand14[14];
         memcpy(rand14, s->buf, 14);
-        memmove(s->buf, s->buf + 14, s->rlen - 14);
+        memmove(s->buf, s->buf + 14, static_cast<size_t>(s->rlen - 14));
         s->rlen -= 14;
         newcamd_on_login_rand(c, rand14);
         if (s->rlen == 0)
@@ -667,7 +678,8 @@ static int newcamd_sock_reply(sockets *s) {
             break; // wait for more
         if (newcamd_process_one(c, s->buf, body + 2) < 0)
             return 0; // conn closed
-        memmove(s->buf, s->buf + body + 2, s->rlen - (body + 2));
+        memmove(s->buf, s->buf + body + 2,
+                static_cast<size_t>(s->rlen - (body + 2)));
         s->rlen -= (body + 2);
     }
     return 0;
@@ -683,7 +695,7 @@ static int newcamd_connect_one(SNewcamdConn *c) {
     c->last_connect_attempt = now;
 
     SNewcamdEndpoint *e = &endpoints[c->endpoint_idx];
-    int fd = tcp_connect(e->host, e->port, NULL, 0);
+    int fd = tcp_connect_src(e->host, e->port, NULL, 0, bind_dev_ip());
     if (fd < 0) {
         LOG("newcamd[%d]: tcp_connect %s:%d failed", c->idx, e->host, e->port);
         return -1;
@@ -767,6 +779,7 @@ static int newcamd_ecm_cb(int filter_id, void *buf_v, int len, void *opaque) {
 }
 
 static SNewcamdPmtKey *alloc_pmt_key() {
+    std::lock_guard<SMutex> lock(conns_mutex);
     for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
         if (!pmt_keys[i]) {
             pmt_keys[i] = (SNewcamdPmtKey *)calloc(1, sizeof(SNewcamdPmtKey));
@@ -778,51 +791,103 @@ static SNewcamdPmtKey *alloc_pmt_key() {
 static void free_pmt_key(SNewcamdPmtKey *k) {
     if (!k)
         return;
-    if (k->filter_id >= 0) {
-        if (k->conn_idx >= 0 && k->conn_idx < nconns && conns[k->conn_idx]) {
-            std::lock_guard<SMutex> lock(conns_mutex);
+    // pmt_keys[] is shared by all adapter threads: unlink under the lock
+    {
+        std::lock_guard<SMutex> lock(conns_mutex);
+        if (k->filter_id >= 0 && k->conn_idx >= 0 && k->conn_idx < nconns &&
+            conns[k->conn_idx])
             clear_pending_for_filter(conns[k->conn_idx], k->filter_id);
-        }
-        del_filter(k->filter_id);
+        for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
+            if (pmt_keys[i] == k) {
+                pmt_keys[i] = NULL;
+                break;
+            }
     }
-    for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
-        if (pmt_keys[i] == k) {
-            pmt_keys[i] = NULL;
-            break;
-        }
+    if (k->filter_id >= 0)
+        del_filter(k->filter_id);
     free(k);
 }
 
-static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt) {
+// newcamd keeps its own PMT -> key map and never uses pmt->opaque,
+// which dvbapi owns (it casts any non-null opaque to its SKey).
+static SNewcamdPmtKey *find_pmt_key_locked(int pmt_id) {
+    for (int i = 0; i < MAX_NEWCAMD_PMT_KEYS; i++)
+        if (pmt_keys[i] && pmt_keys[i]->pmt_id == pmt_id)
+            return pmt_keys[i];
+    return NULL;
+}
+
+// A re-add (e.g. a PMT update) keeps the key while it still matches the
+// program and its ECM pid is listed for the key's CAID.
+static bool pmt_keeps_key_locked(adapter *ad, SPMT *pmt, SNewcamdPmtKey *k) {
+    if (k->adapter != ad->id || k->sid != pmt->sid)
+        return false;
+    SNewcamdConn *c = (k->conn_idx >= 0 && k->conn_idx < nconns)
+                          ? conns[k->conn_idx]
+                          : NULL;
+    if (!c)
+        return false;
+    for (int i = 0; i < pmt->caids; i++) {
+        SPMTCA *ca = pmt->ca[i];
+        if (ca && ca->id == c->caid && ca->pid == k->ecm_pid)
+            return true;
+    }
+    return false;
+}
+
+bool newcamd_owns_pmt(int pmt_id) {
+    std::lock_guard<SMutex> lock(conns_mutex);
+    return find_pmt_key_locked(pmt_id) != NULL;
+}
+
+static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt, int update) {
     if (nconns == 0)
         return TABLES_RESULT_ERROR_NORETRY;
 
-    // pmt->opaque is a single slot shared with dvbapi; if someone else
-    // already claimed this PMT (e.g. --dvbapi running alongside us),
-    // stand down so del_pmt doesn't try to free the wrong object.
-    if (pmt->opaque)
+    // Held from the ownership check to the claim; dvbapi_add_pmt does the
+    // same, so only one descrambler wins a PMT (order: pmt -> conns).
+    std::lock_guard<SMutex> plock(pmt->mutex);
+    SNewcamdPmtKey *k;
+    bool keep = false;
+    {
+        std::lock_guard<SMutex> lock(conns_mutex);
+        k = find_pmt_key_locked(pmt->id);
+        if (k)
+            keep = pmt_keeps_key_locked(ad, pmt, k);
+    }
+    if (k && keep) {
+        LOG("newcamd: ca_add_pmt pmt=%d %s, keeping ecm_pid=%d", pmt->id,
+            update ? "update" : "re-add", k->ecm_pid);
+        return TABLES_RESULT_OK;
+    }
+    if (k) {
+        LOG("newcamd: ca_add_pmt pmt=%d key no longer matches, rebuilding",
+            pmt->id);
+        free_pmt_key(k);
+    } else if (pmt->opaque) {
+        // One descrambler per PMT: a set opaque means dvbapi has it.
         return TABLES_RESULT_ERROR_NORETRY;
+    }
 
     // A PMT may list several CAIDs across providers; we pick the first one
     // we have a configured reader for and wire up a single decode for it.
-    // pmt->opaque is a single slot, so it's one decode per PMT regardless.
     std::lock_guard<SMutex> lock(conns_mutex);
     for (int i = 0; i < pmt->caids; i++) {
         SPMTCA *ca = pmt->ca[i];
         if (!ca)
             continue;
-        SNewcamdConn *c = conn_for_caid_locked(ca->id);
+        SNewcamdConn *c = conn_for_caid_locked(static_cast<uint16_t>(ca->id));
         if (!c)
             continue;
 
-        SNewcamdPmtKey *k = alloc_pmt_key();
+        k = alloc_pmt_key();
         if (!k)
             return TABLES_RESULT_ERROR_NORETRY;
         k->conn_idx = c->idx;
         k->pmt_id = pmt->id;
         k->adapter = ad->id;
         k->ecm_pid = ca->pid;
-        k->sid = pmt->sid;
+        k->sid = static_cast<uint16_t>(pmt->sid);
         k->last_parity = -1;
         k->filter_id = -1;
 
@@ -834,7 +899,6 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt) {
             free_pmt_key(k);
             return TABLES_RESULT_ERROR_NORETRY;
         }
-        pmt->opaque = k;
         LOG("newcamd[%d]: ca_add_pmt pmt=%d caid=%04X sid=%04X ecm_pid=%d",
             c->idx, pmt->id, ca->id, pmt->sid, ca->pid);
         return TABLES_RESULT_OK;
@@ -848,11 +912,14 @@ static int newcamd_ca_add_pmt(adapter *ad, SPMT *pmt) {
 
 static int newcamd_ca_del_pmt(adapter *ad, SPMT *pmt) {
     (void)ad;
-    SNewcamdPmtKey *k = (SNewcamdPmtKey *)pmt->opaque;
+    SNewcamdPmtKey *k;
+    {
+        std::lock_guard<SMutex> lock(conns_mutex);
+        k = find_pmt_key_locked(pmt->id);
+    }
     if (k) {
         LOG("newcamd: ca_del_pmt pmt=%d", pmt->id);
         free_pmt_key(k);
-        pmt->opaque = NULL;
     }
     return TABLES_RESULT_OK;
 }
@@ -908,14 +975,14 @@ static void parse_one_endpoint(char *spec) {
     nendpoints++;
 }
 
-void parse_newcamd_opt(char *optarg) {
+void parse_newcamd_opt(char *arg) {
     // host:port:user:pass:deskey[,host:port:user:pass:deskey...]
     char buf[1024];
-    if (strlen(optarg) >= sizeof(buf))
+    if (strlen(arg) >= sizeof(buf))
         LOG("newcamd: --newcamd / MINISAT_NEWCAMD truncated at %zu bytes; "
             "trailing endpoint(s) may be dropped",
             sizeof(buf) - 1);
-    safe_strncpy(buf, optarg);
+    safe_strncpy(buf, arg);
 
     char *p = buf;
     while (p && *p) {
@@ -937,7 +1004,7 @@ void init_newcamd() {
 
     nconns = 0;
     for (int i = 0; i < nendpoints; i++) {
-        SNewcamdConn *c = (SNewcamdConn *)calloc(1, sizeof(SNewcamdConn));
+        SNewcamdConn *c = new (std::nothrow) SNewcamdConn();
         if (!c)
             break;
         c->idx = nconns;

@@ -80,7 +80,7 @@ static uint32_t hdhr_crc32(const uint8_t *buf, int len) {
 static int active_tuner_count(void) {
     int n = 0;
     for (int i = 0; i < MAX_ADAPTERS; i++)
-        if (a[i])
+        if (get_adapter_slot(i))
             n++;
     if (n < 1)
         n = 1;
@@ -179,31 +179,28 @@ static void hdhr_maybe_reload(void) {
 // Extract host[:port] from the request. Returns whatever the client used
 // to reach us so URLs in the lineup resolve from their perspective.
 // Falls back to the locally-bound socket address + opts.http_port.
-static void hdhr_get_request_host(char **arg, int la, sockets *s, char *out,
-                                  int outsz) {
-    char *hostval = NULL;
-    for (int i = 0; i < la; i++) {
-        if (arg[i] && strncasecmp("Host:", arg[i], 5) == 0) {
+static void hdhr_get_request_host(const std::vector<std::string_view> &arg,
+                                  sockets *s, char *out, int outsz) {
+    std::string_view hostval;
+    for (size_t i = 0; i < arg.size(); i++) {
+        if (starts_with_case_insensitive(arg[i], "Host:")) {
             hostval = header_parameter(arg, i);
             break;
         }
     }
-    if (hostval) {
-        char *t = trim(hostval);
-        if (*t) {
-            if (strchr(t, ':')) {
-                snprintf(out, outsz, "%s", t);
-            } else {
-                snprintf(out, outsz, "%s:%u", t, opts.http_port);
-            }
-            return;
-        }
+    if (!hostval.empty()) {
+        int n = static_cast<int>(hostval.size());
+        if (hostval.find(':') != std::string_view::npos)
+            snprintf(out, static_cast<size_t>(outsz), "%.*s", n, hostval.data());
+        else
+            snprintf(out, static_cast<size_t>(outsz), "%.*s:%u", n, hostval.data(), opts.http_port);
+        return;
     }
     char localip[64];
     if (s && get_sock_shost(s->sock, localip, sizeof(localip)))
-        snprintf(out, outsz, "%s:%u", localip, opts.http_port);
+        snprintf(out, static_cast<size_t>(outsz), "%s:%u", localip, opts.http_port);
     else
-        snprintf(out, outsz, "127.0.0.1:%u", opts.http_port);
+        snprintf(out, static_cast<size_t>(outsz), "127.0.0.1:%u", opts.http_port);
 }
 
 // Rewrite the scheme+host[:port] prefix of `src_url` to use `new_host`.
@@ -213,14 +210,14 @@ static void hdhr_rewrite_url(const char *src_url, const char *new_host,
                              char *out, int outsz) {
     const char *p = strstr(src_url, "://");
     if (!p) {
-        snprintf(out, outsz, "http://%s%s%s", new_host,
+        snprintf(out, static_cast<size_t>(outsz), "http://%s%s%s", new_host,
                  src_url[0] == '/' ? "" : "/", src_url);
         return;
     }
     const char *path = strchr(p + 3, '/');
     if (!path)
         path = "/";
-    snprintf(out, outsz, "http://%s%s", new_host, path);
+    snprintf(out, static_cast<size_t>(outsz), "http://%s%s", new_host, path);
 }
 
 static int json_escape(const char *src, char *dst, int dstsz) {
@@ -229,7 +226,7 @@ static int json_escape(const char *src, char *dst, int dstsz) {
         unsigned char c = (unsigned char)*p;
         if (c == '"' || c == '\\') {
             dst[o++] = '\\';
-            dst[o++] = c;
+            dst[o++] = static_cast<char>(c);
         } else if (c == '\n') {
             dst[o++] = '\\';
             dst[o++] = 'n';
@@ -240,9 +237,9 @@ static int json_escape(const char *src, char *dst, int dstsz) {
             dst[o++] = '\\';
             dst[o++] = 't';
         } else if (c < 0x20) {
-            o += snprintf(dst + o, dstsz - o, "\\u%04x", c);
+            o += snprintf(dst + o, static_cast<size_t>(dstsz - o), "\\u%04x", c);
         } else {
-            dst[o++] = c;
+            dst[o++] = static_cast<char>(c);
         }
     }
     dst[o] = 0;
@@ -267,7 +264,7 @@ static int build_discover_json(const char *host, char *buf, int sz) {
              "\"BaseURL\":\"http://%s\","
              "\"LineupURL\":\"http://%s/lineup.json\""
              "}",
-             name_esc, version, hdhr_device_id, active_tuner_count(), host,
+             name_esc, app_version, hdhr_device_id, active_tuner_count(), host,
              host);
     return ptr;
 }
@@ -341,28 +338,23 @@ static const char *XML_HDR = "Content-Type: text/xml; charset=utf-8\r\n"
                              "Connection: close\r\n"
                              "Access-Control-Allow-Origin: *";
 
-int hdhr_handle_http(sockets *s, char **arg, int la) {
-    if (!arg || !arg[1])
+int hdhr_handle_http(sockets *s, const std::vector<std::string_view> &arg) {
+    if (arg.size() < 2)
         return 0;
-    const char *path = arg[1];
     // Strip query string for matching (e.g. /lineup.post?scan=start).
-    char route[64];
-    safe_strncpy(route, (char *)path);
-    char *q = strchr(route, '?');
-    if (q)
-        *q = 0;
+    std::string_view route = arg[1].substr(0, arg[1].find('?'));
 
-    int is_discover = !strcmp(route, "/discover.json");
-    int is_lineup = !strcmp(route, "/lineup.json");
-    int is_status = !strcmp(route, "/lineup_status.json");
-    int is_devxml = !strcmp(route, "/device.xml");
-    int is_post = !strcmp(route, "/lineup.post");
+    bool is_discover = route == "/discover.json";
+    bool is_lineup = route == "/lineup.json";
+    bool is_status = route == "/lineup_status.json";
+    bool is_devxml = route == "/device.xml";
+    bool is_post = route == "/lineup.post";
     if (!is_discover && !is_lineup && !is_status && !is_devxml && !is_post)
         return 0;
 
     hdhr_maybe_reload();
     char host[128];
-    hdhr_get_request_host(arg, la, s, host, sizeof(host));
+    hdhr_get_request_host(arg, s, host, sizeof(host));
 
     if (is_post) {
         // Plex hits /lineup.post?scan=start when "rescan". We don't actually
@@ -398,7 +390,7 @@ int hdhr_handle_http(sockets *s, char **arg, int la) {
     int sz = 1024 + (HDHR_NAME_LEN * 2 + HDHR_URL_LEN + 128) * hdhr_channel_count;
     if (sz < 2048)
         sz = 2048;
-    char *body = (char *)malloc(sz);
+    char *body = (char *)malloc(static_cast<size_t>(sz));
     if (!body) {
         http_response(s, 500, NULL, NULL, 0, 0);
         return 1;
@@ -417,17 +409,17 @@ int hdhr_handle_http(sockets *s, char **arg, int la) {
 // Discovery request type 0x0002 → reply type 0x0003.
 
 static void hdhr_put_be16(uint8_t *buf, uint16_t v) {
-    buf[0] = (v >> 8) & 0xFF;
-    buf[1] = v & 0xFF;
+    buf[0] = static_cast<uint8_t>(v >> 8);
+    buf[1] = static_cast<uint8_t>(v);
 }
 static void hdhr_put_be32(uint8_t *buf, uint32_t v) {
-    buf[0] = (v >> 24) & 0xFF;
-    buf[1] = (v >> 16) & 0xFF;
-    buf[2] = (v >> 8) & 0xFF;
-    buf[3] = v & 0xFF;
+    buf[0] = static_cast<uint8_t>(v >> 24);
+    buf[1] = static_cast<uint8_t>(v >> 16);
+    buf[2] = static_cast<uint8_t>(v >> 8);
+    buf[3] = static_cast<uint8_t>(v);
 }
 static uint16_t hdhr_get_be16(const uint8_t *buf) {
-    return ((uint16_t)buf[0] << 8) | buf[1];
+    return static_cast<uint16_t>((buf[0] << 8) | buf[1]);
 }
 
 int hdhr_udp_reply(sockets *s) {
@@ -462,20 +454,20 @@ int hdhr_udp_reply(sockets *s) {
 
     int payload_len = o - 4;
     hdhr_put_be16(pkt, HDHR_TYPE_DISCOVER_RPY);
-    hdhr_put_be16(pkt + 2, payload_len);
+    hdhr_put_be16(pkt + 2, static_cast<uint16_t>(payload_len));
 
     uint32_t crc = hdhr_crc32(pkt, o);
     // Standard HDHR puts CRC little-endian.
-    pkt[o++] = crc & 0xFF;
-    pkt[o++] = (crc >> 8) & 0xFF;
-    pkt[o++] = (crc >> 16) & 0xFF;
-    pkt[o++] = (crc >> 24) & 0xFF;
+    pkt[o++] = static_cast<uint8_t>(crc);
+    pkt[o++] = static_cast<uint8_t>(crc >> 8);
+    pkt[o++] = static_cast<uint8_t>(crc >> 16);
+    pkt[o++] = static_cast<uint8_t>(crc >> 24);
 
-    int wb = sendto(s->sock, pkt, o, MSG_NOSIGNAL, &s->sa.sa,
-                    SOCKADDR_SIZE(s->sa));
+    ssize_t wb = sendto(s->sock, pkt, static_cast<size_t>(o), MSG_NOSIGNAL,
+                        &s->sa.sa, SOCKADDR_SIZE(s->sa));
     if (wb != o) {
         char ra[64];
-        LOG("HDHR: incomplete discover reply to %s: %d/%d (%s)",
+        LOG("HDHR: incomplete discover reply to %s: %zd/%d (%s)",
             get_sockaddr_host(s->sa, ra, sizeof(ra)), wb, o, strerror(errno));
     }
     return 0;

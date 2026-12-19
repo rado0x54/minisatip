@@ -5,6 +5,7 @@
 #include "adapter.h"
 #include "pmt.h"
 #include "stream.h"
+#include <atomic>
 
 #define DVBAPI_PROTOCOL_VERSION 2
 
@@ -56,12 +57,14 @@
 #define MAX_PMT_DATA 1880
 #define MAX_KEY_FILTERS 20
 typedef struct struct_key {
-    char enabled;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> allocated{false};
+    SMutex mutex;
     int pmt_id;
     int algo;
     unsigned char cw[2][16];
     uint32_t cw_time[2];
-    int key_len;
+    size_t key_len;
     int sid;
     int pmt_pid;
     int64_t last_ecm, last_dmx_stop;
@@ -69,7 +72,9 @@ typedef struct struct_key {
     uint16_t caid, info_pid;
     uint32_t prid;
     int ecmtime;
-    int demux_index, adapter_index;
+    // Compared across keys in keys_del without their locks.
+    std::atomic<int> demux_index{-1};
+    int adapter_index;
     int id;
     int adapter;
     int ver;
@@ -84,7 +89,16 @@ typedef struct struct_key {
         ecm_parity[MAX_KEY_FILTERS];
     int64_t last_parity_change;
     unsigned char icam_ecm;
+    unsigned char is_icam;
+    uint32_t capmt_hash;  // content hash of the last CAPMT sent
+    int capmt_hash_valid; // set once a send is known delivered
+    // Descramble watchdog: key creation, first pass with no decrypt
+    int64_t created, stall_start;
 } SKey;
+
+constexpr size_t KEYS_BUCKETS =
+    (MAX_KEYS + kSegmentBucketSize - 1) / kSegmentBucketSize;
+extern SegmentedPool<SKey *, KEYS_BUCKETS, MAX_KEYS> keys;
 
 void init_dvbapi();
 int have_dvbapi();
@@ -92,13 +106,14 @@ int dvbapi_enabled();
 int send_ecm(int filter_id, unsigned char *b, int len, void *opaque);
 int batch_size();
 int decrypt_stream(adapter *ad, void *arg);
-int keys_add(int i, int adapter, int pmt_id);
+int keys_add(int aid, int pmt_id);
 int keys_del(int i);
 int dvbapi_process_pmt(unsigned char *b, adapter *ad);
 void dvbapi_pid_add(adapter *a, int pid, SPid *cp, int existing);
 void dvbapi_pid_del(adapter *a, int pid, SPid *cp);
 void register_dvbapi();
 void unregister_dvbapi();
+void dvbapi_descramble_watchdog(adapter *ad);
 void send_client_info(sockets *s);
 void set_algo(SKey *k, int algo, int mode);
 

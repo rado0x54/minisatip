@@ -17,7 +17,9 @@
  * USA
  *
  */
+#include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -25,6 +27,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <ranges>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,9 +54,7 @@
 
 #define DEFAULT_LOG LOG_SOCKETWORKS
 
-sockets *s[MAX_SOCKS];
-int max_sock;
-SMutex s_mutex;
+SegmentedPool<sockets *, SOCKS_BUCKETS> sockets_pool;
 
 // returns the protocol (AF_INET, AF_INET6) or 0 in case of failure
 int fill_sockaddr(USockAddr *serv, char *host, int port, int ipv4_only) {
@@ -94,24 +95,139 @@ int fill_sockaddr(USockAddr *serv, char *host, int port, int ipv4_only) {
     {
         family = AF_INET;
         serv->sin.sin_addr.s_addr = htonl(INADDR_ANY);
-        serv->sin.sin_family = family;
-        serv->sin.sin_port = htons(port);
+        serv->sin.sin_family = AF_INET;
+        serv->sin.sin_port = htons(static_cast<uint16_t>(port));
     } else if (!family) // LISTEN on IPv6 AND IPv4
     {
         family = AF_INET6;
-        serv->sin6.sin6_family = family;
+        serv->sin6.sin6_family = AF_INET6;
         serv->sin6.sin6_flowinfo = 0;
         serv->sin6.sin6_addr = in6addr_any;
-        serv->sin6.sin6_port = htons(port);
+        serv->sin6.sin6_port = htons(static_cast<uint16_t>(port));
     }
     return family;
 }
 
 char localip[MAX_HOST];
+
+// Checks --bind-dev format: non-empty, fits ifname, no separators.
+int validate_bind_dev(char *dev) {
+    if (!dev || !dev[0] || strlen(dev) >= IFNAMSIZ ||
+        strcspn(dev, "/ \t\r\n") != strlen(dev))
+        return -1;
+    return 0;
+}
+
+// Resolves the IPv4 address of a local device via ioctl.
+int get_dev_ip(char *dev, char *buf, socklen_t len) {
+    struct ifreq ifr;
+    int sock, rv = -1;
+    if (!dev || !dev[0] || !buf || len < INET_ADDRSTRLEN ||
+        strlen(dev) >= sizeof(ifr.ifr_name))
+        return -1;
+    sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0)
+        return -1;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", dev);
+    if (!ioctl(sock, SIOCGIFADDR, &ifr)) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ifr.ifr_addr;
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, len))
+            rv = 0;
+    }
+    close(sock);
+    return rv;
+}
+
+// Resolve bind opts: reject dev+addr mix, store device IP, default http.
+int resolve_bind_opts() {
+    static char bind_ip[MAX_HOST], bind_http_ip[MAX_HOST];
+    char dev_ip[MAX_HOST];
+    if (opts.bind && !opts.bind[0])
+        opts.bind = NULL;
+    if (opts.bind_http && !opts.bind_http[0])
+        opts.bind_http = NULL;
+    if (opts.bind_dev && !opts.bind_dev[0])
+        opts.bind_dev = NULL;
+    // Pointers to our own statics mean a previous resolve, not a conflict.
+    int has_bind = opts.bind && opts.bind != bind_ip;
+    int has_http = opts.bind_http && opts.bind_http != bind_http_ip;
+    int has_dev = opts.bind_dev != NULL;
+
+    if (has_dev && (has_bind || has_http)) {
+        LOG("--bind-dev cannot be combined with --bind or --bind-http");
+        return -1;
+    }
+    if (has_dev) {
+        if (get_dev_ip(opts.bind_dev, dev_ip, sizeof(dev_ip))) {
+            LOG("Cannot resolve --bind-dev %s", opts.bind_dev);
+            return -1;
+        }
+        safe_strncpy(bind_ip, dev_ip);
+        safe_strncpy(bind_http_ip, dev_ip);
+        opts.bind = bind_ip;
+        opts.bind_http = bind_http_ip;
+    } else if (has_bind && !has_http) {
+        opts.bind_http = opts.bind;
+    }
+    return 0;
+}
+
+// --bind-dev IP for sources/joins, if set; call resolve_bind_opts first.
+char *bind_dev_ip() {
+    if (opts.bind_dev && opts.bind_dev[0])
+        return opts.bind;
+    return NULL;
+}
+
+// Restricts a socket to opts.bind_dev. Returns 0 when applied
+// or unset, 1 when unavailable (non-root/unsupported), -1 on error.
+int set_socket_bind_dev(int sock) {
+    if (!opts.bind_dev || !opts.bind_dev[0])
+        return 0;
+#if defined(SO_BINDTODEVICE)
+    if (strlen(opts.bind_dev) >= IFNAMSIZ) {
+        LOG("Device name %s too long", opts.bind_dev);
+        return -1;
+    }
+    if (setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, opts.bind_dev,
+                   static_cast<socklen_t>(strlen(opts.bind_dev) + 1)) < 0) {
+        if (errno == EPERM || errno == EACCES) {
+            LOG("No permission to bind socket %d to %s, using IP binding", sock,
+                opts.bind_dev);
+            return 1;
+        }
+        LOG("Failed to bind socket %d to device %s: %s", sock, opts.bind_dev,
+            strerror(errno));
+        return -1;
+    }
+    return 0;
+#else
+    LOG("SO_BINDTODEVICE unsupported, using IP binding for %s", opts.bind_dev);
+    return 1;
+#endif
+}
+
+// Checks whether a socket is restricted to opts.bind_dev.
+int socket_bind_dev_ok(int sock) {
+    if (!opts.bind_dev || !opts.bind_dev[0])
+        return 1;
+#if defined(SO_BINDTODEVICE)
+    char dev[IFNAMSIZ];
+    socklen_t len = sizeof(dev);
+    memset(dev, 0, sizeof(dev));
+    if (getsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, dev, &len) < 0)
+        return 0;
+    return !strncmp(dev, opts.bind_dev, sizeof(dev));
+#else
+    (void)sock;
+    return 0;
+#endif
+}
+
 char *getlocalip() {
     const char *dest = opts.disc_host;
     int port = 1900;
-
     USockAddr serv;
 
     int family = fill_sockaddr(&serv, (char *)dest, port, opts.use_ipv4_only);
@@ -121,6 +237,7 @@ char *getlocalip() {
     // Socket could not be created
     if (sock < 0) {
         LOG("getlocalip: Cannot create socket: %s", strerror(errno));
+        memset(localip, 0, sizeof(localip));
         return localip;
     }
 
@@ -151,17 +268,31 @@ int udp_bind(char *addr, int port, int ipv4_only) {
         LOG("udp_bind failed: socket(): %s", strerror(errno));
         return -1;
     }
+    if (set_socket_bind_dev(sock) < 0) {
+        close(sock);
+        return -1;
+    }
 
     if (family == AF_INET && addr && atoi(addr) >= 239) {
         struct ip_mreq mreq;
+        // Join-interface only; cached at startup, never resolved here.
+        char *mcast_if = bind_dev_ip();
 
         mreq.imr_multiaddr.s_addr = inet_addr(addr);
-        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        mreq.imr_interface.s_addr =
+            mcast_if ? inet_addr(mcast_if) : htonl(INADDR_ANY);
         is_multicast = 1;
         LOG("setting multicast for %s", addr);
         if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq,
                        sizeof(mreq)) == -1) {
             LOG("membership error: %s", strerror(errno));
+        }
+        if (mcast_if) {
+            struct in_addr ifaddr;
+            ifaddr.s_addr = inet_addr(mcast_if);
+            if (setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &ifaddr,
+                           sizeof(ifaddr)) < 0)
+                LOG("multicast if error: %s", strerror(errno));
         }
     }
     if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) <
@@ -186,6 +317,7 @@ int udp_bind(char *addr, int port, int ipv4_only) {
                 close(sock);
                 return -1;
             }
+            LOG("udp_bind: bound %s to ANY (multicast fallback)", addr);
         } else {
             LOG("udp_bind: failed: bind() on host %s port %d: error %s", addr,
                 port, strerror(errno));
@@ -208,6 +340,18 @@ int udp_bind_connect(char *src, int sport, char *dest, int dport,
     int sock;
     char localhost[100];
     int family = fill_sockaddr(serv, dest, dport, opts.use_ipv4_only);
+    if (src && src[0]) {
+        USockAddr src_add;
+        // Skip a valid wrong-family source like tcp_connect_src does;
+        // a garbage source still fails in udp_bind below.
+        bool resolved = fill_sockaddr(&src_add, src, 0, family == AF_INET) ||
+                        fill_sockaddr(&src_add, src, 0, 0);
+        if (resolved && src_add.sa.sa_family != family) {
+            LOG("%s: ignoring source %s (family %d) for family %d socket",
+                __FUNCTION__, src, src_add.sa.sa_family, family);
+            src = NULL;
+        }
+    }
     sock = udp_bind(src, sport, family == AF_INET);
     if (sock < 0)
         return sock;
@@ -221,40 +365,6 @@ int udp_bind_connect(char *src, int sport, char *dest, int dport,
         get_sockaddr_host(*serv, localhost, sizeof(localhost)),
         get_sockaddr_port(*serv));
 
-    return sock;
-}
-
-int udp_connect(char *addr, int port, USockAddr *serv) {
-    USockAddr sv;
-    int sock, optval = 1;
-    int family;
-    char localhost[100];
-
-    if (serv == NULL)
-        serv = &sv;
-    if (!(family = fill_sockaddr(serv, addr, port, opts.use_ipv4_only)))
-        return -1;
-    sock = socket(family, SOCK_DGRAM, IPPROTO_IP);
-    if (sock < 0) {
-        LOG("udp_connect failed: socket() %s", strerror(errno));
-        return -1;
-    }
-
-    if (family == AF_INET && setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &optval,
-                                        sizeof(optval)) < 0) {
-        LOG("udp_bind: setsockopt(SO_REUSEADDR): %s", strerror(errno));
-        close(sock);
-        return -1;
-    }
-
-    if (connect(sock, &serv->sa, SOCKADDR_SIZE(*serv)) < 0) {
-        LOG("udp_connect: failed: bind(): %s", strerror(errno));
-        close(sock);
-        return -1;
-    }
-    LOG("New UDP socket %d connected to %s:%d", sock,
-        get_sockaddr_host(*serv, localhost, sizeof(localhost)),
-        get_sockaddr_port(*serv));
     return sock;
 }
 
@@ -310,6 +420,10 @@ int tcp_connect_src(char *addr, int port, USockAddr *serv, int blocking,
         LOG("tcp_connect failed: socket() %s", strerror(errno));
         return -1;
     }
+    if (set_socket_bind_dev(sock) < 0) {
+        close(sock);
+        return -1;
+    }
 
     if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) <
         0) {
@@ -329,11 +443,17 @@ int tcp_connect_src(char *addr, int port, USockAddr *serv, int blocking,
 
     if (src && src[0]) {
         USockAddr src_add;
-        if (!fill_sockaddr(&src_add, src, 0, family == AF_INET)) {
+        // Retry without family restriction: a valid wrong-family source is
+        // skipped below, while a garbage source still fails the connection.
+        if (!fill_sockaddr(&src_add, src, 0, family == AF_INET) &&
+            !fill_sockaddr(&src_add, src, 0, 0)) {
             close(sock);
             return -1;
         }
-        if (bind(sock, &src_add.sa, SOCKADDR_SIZE(src_add)) < 0) {
+        if (src_add.sa.sa_family != family) {
+            LOG("%s: ignoring source %s (family %d) for family %d socket",
+                __FUNCTION__, src, src_add.sa.sa_family, family);
+        } else if (bind(sock, &src_add.sa, SOCKADDR_SIZE(src_add)) < 0) {
             LOG("%s: failed: bind() on address: %s: error %s", __FUNCTION__,
                 src, strerror(errno));
             close(sock);
@@ -356,9 +476,6 @@ int tcp_connect_src(char *addr, int port, USockAddr *serv, int blocking,
     return sock;
 }
 
-int tcp_connect(char *addr, int port, USockAddr *serv, int blocking) {
-    return tcp_connect_src(addr, port, serv, blocking, NULL);
-}
 int tcp_listen(char *addr, int port, int ipv4_only) {
     USockAddr serv;
     int sock, optval = 1;
@@ -371,6 +488,10 @@ int tcp_listen(char *addr, int port, int ipv4_only) {
     sock = socket(family, SOCK_STREAM, IPPROTO_IP);
     if (sock < 0) {
         LOG("tcp_listen failed: socket(): %s", strerror(errno));
+        return -1;
+    }
+    if (set_socket_bind_dev(sock) < 0) {
+        close(sock);
         return -1;
     }
     if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval)) <
@@ -432,8 +553,6 @@ int connect_local_socket(char *file, int blocking) {
     return sock;
 }
 
-int no_action(int s __attribute__((unused))) { return 1; }
-
 int sockets_accept(int socket __attribute__((unused)),
                    void *buf __attribute__((unused)),
                    size_t len __attribute__((unused)), sockets *ss) {
@@ -453,7 +572,7 @@ int sockets_accept(int socket __attribute__((unused)),
         return 1;
     }
     if (ss->action != NULL) {
-        ss->action(s[ni]);
+        ss->action(sockets_pool[static_cast<size_t>(ni)]);
     }
     set_linux_socket_timeout(new_sock);
 
@@ -461,7 +580,7 @@ int sockets_accept(int socket __attribute__((unused)),
 }
 
 int sockets_read(int socket, void *buf, size_t len, sockets *ss, int *rv) {
-    *rv = read(socket, buf, len);
+    *rv = static_cast<int>(read(socket, buf, len));
     if (*rv > 0 && ss->type == TYPE_DVR && (opts.debug & LOG_DMX))
         _dump_packets("read ->", (unsigned char *)buf, *rv, ss->rlen);
 
@@ -470,14 +589,14 @@ int sockets_read(int socket, void *buf, size_t len, sockets *ss, int *rv) {
 
 int sockets_recv(int socket, void *buf, size_t len, sockets *ss, int *rv) {
     int slen = sizeof(ss->sa);
-    *rv = recvfrom(socket, buf, len, 0, &ss->sa.sa, (socklen_t *)&slen);
+    *rv = static_cast<int>(
+        recvfrom(socket, buf, len, 0, &ss->sa.sa, (socklen_t *)&slen));
     // 0 is totally acceptable for UDP
     return (*rv >= 0);
 }
 
 int sockets_add(int sock, USockAddr *sa, int sid, int type, socket_action a,
                 socket_action c, socket_action t) {
-    int i;
     char ra[50];
     sockets *ss;
 
@@ -488,19 +607,12 @@ int sockets_add(int sock, USockAddr *sa, int sid, int type, socket_action a,
     if (sock == SOCK_TIMEOUT && t == NULL)
         LOG_AND_RETURN(-1, "sockets_add timeout without timeout function");
 
-    std::lock_guard<SMutex> lock(s_mutex);
-
-    i = find_new_id((void **)s, MAX_SOCKS);
-    if (i == -1)
+    ss = sockets_pool.obtain();
+    if (!ss)
         LOG_AND_RETURN(-1, "sockets_add failed for socks %d", sock);
-    if (!s[i]) {
-        s[i] = new sockets();
-    }
-
-    ss = s[i];
-    ss->enabled = 1;
-    std::lock_guard<SMutex> lock2(ss->mutex);
-    ss->is_enabled = 1;
+    int i = ss->id;
+    // No lock: nobody reaches the slot before enabled is set below, and
+    // locking it under the caller's adapter/stream lock inverts their order.
     ss->force_close = 0;
     ss->sock = sock;
     ss->nonblock = !!(type & TYPE_NONBLOCK);
@@ -519,13 +631,10 @@ int sockets_add(int sock, USockAddr *sa, int sid, int type, socket_action a,
     ss->type = type & ~(TYPE_NONBLOCK | TYPE_CONNECT);
     ss->rtime = getTick();
     ss->wtime = 0;
-    if (max_sock <= i)
-        max_sock = i + 1;
     ss->opaque = ss->opaque2 = ss->opaque3 = NULL;
     ss->buf = NULL;
     ss->lbuf = 0;
     ss->timeout_ms = 0;
-    ss->id = i;
     ss->sock_err = 0;
     ss->overflow = 0;
     ss->iteration = 0;
@@ -535,7 +644,7 @@ int sockets_add(int sock, USockAddr *sa, int sid, int type, socket_action a,
     ss->close_unix_socket = true;
 
     ss->read = (read_action)sockets_read;
-    if (ss->type == TYPE_UDP || ss->type == TYPE_RTCP)
+    if (ss->type == TYPE_UDP || ss->type == TYPE_RTCP || ss->type == TYPE_RTP)
         ss->read = (read_action)sockets_recv;
     else if (ss->type == TYPE_SERVER)
         ss->read = (read_action)(void *)sockets_accept;
@@ -543,33 +652,31 @@ int sockets_add(int sock, USockAddr *sa, int sid, int type, socket_action a,
     if (type & TYPE_CONNECT)
         ss->events |= POLLOUT;
 
+    ss->enabled = 1;
     LOG("sockets_add: handle %d (type %d) returning socket sock %d [%s:%d] "
         "read: "
         "%p",
         ss->sock, ss->type, i, get_sockaddr_host(ss->sa, ra, sizeof(ra)),
-        get_sockaddr_port(ss->sa), ss->read);
+        get_sockaddr_port(ss->sa), reinterpret_cast<void *>(ss->read));
     return i;
 }
 
 int sockets_del(int sock) {
-    int i, so;
+    int so;
     sockets *ss;
-    std::unique_lock<SMutex> lock(s_mutex);
-
-    if (sock < 0 || sock >= MAX_SOCKS || !s[sock] || !s[sock]->enabled ||
-        !s[sock]->is_enabled) {
+    if (sock < 0 || sock >= MAX_SOCKS)
         return 0;
-    }
 
-    ss = s[sock];
-    std::unique_lock<SMutex> lock2(ss->mutex);
-    if (!ss->enabled) {
+    ss = sockets_pool[static_cast<size_t>(sock)];
+    if (!ss)
         return 0;
-    }
+    std::unique_lock<SMutex> lock(ss->mutex);
+    if (!ss->enabled)
+        return 0;
+    ss->enabled = 0;
     if (ss->close)
         ss->close(ss);
 
-    ss->is_enabled = 0;
     so = ss->sock;
     ss->sock = -1; // avoid infinite loop
     LOG("sockets_del: sock %d -> handle %d, sid %d, overflow bytes %d, "
@@ -581,13 +688,6 @@ int sockets_del(int sock) {
         close(so);
     }
     ss->sid = -1;
-    i = MAX_SOCKS;
-    while (--i >= 0)
-        if (s[i] && !s[i]->enabled)
-            s[i]->sock = -1;
-        else if (s[i] && s[i]->enabled)
-            break;
-    max_sock = i + 1;
     ss->events = 0;
     ss->master = -1;
     if ((ss->flags & 1) && ss->buf)
@@ -603,27 +703,41 @@ int sockets_del(int sock) {
 
     LOG("sockets_del: sock %d Last open socket is at index %d current_handle "
         "%d",
-        sock, i, so);
+        sock, (int)sockets_pool.size(), so);
 
-    ss->enabled = 0;
-    lock2.unlock();
+    // Free last: teardown above must not overlap a reuse.
+    ss->allocated = false;
     lock.unlock();
 
-    for (i = 0; i < MAX_SOCKS; i++)
-        if (s[i] && s[i]->enabled && s[i]->master == sock) {
-            LOG("Closing slave socket index %d (master sock %d)", i, sock);
-            sockets_del(i);
+    for (sockets *slave : sockets_pool)
+        if (slave->master == sock) {
+            LOG("Closing slave socket index %d (master sock %d)", slave->id,
+                sock);
+            sockets_del(slave->id);
         }
     return 0;
+}
+
+// Destruction releases resources only: no close callback,
+// just the fd and owned buffers.
+struct_sockets::~struct_sockets() {
+    int so = sock;
+    sock = -1;
+    if (so >= 0 && close_unix_socket)
+        ::close(so);
+    if ((flags & 1) && buf)
+        free(buf);
+    free_fifo(&fifo);
+    free(prio_data);
 }
 #undef DEFAULT_LOG
 #define DEFAULT_LOG LOG_SOCKET
 
-int run_loop = 1;
+std::atomic<int> run_loop{1}; // cleared by the signal handler
 extern pthread_t main_tid;
 extern int bwnotify;
-extern int64_t bwtt, bw, buffered_bytes, dropped_bytes;
-extern uint32_t writes, failed_writes;
+extern std::atomic<int64_t> bw, buffered_bytes, dropped_bytes;
+extern std::atomic<uint32_t> writes, failed_writes;
 
 // remove __thread if your platform does not support threads.
 // also make sure to run with option -t (no threads)
@@ -635,7 +749,8 @@ SMutex thread_mutex;
 int get_thread_index() {
     int i;
     std::lock_guard<SMutex> lock(thread_mutex);
-    for (i = 0; i < MAX_THREAD_INFO; i++)
+    // slot 0 is the main thread's, which does not come here
+    for (i = 1; i < MAX_THREAD_INFO; i++)
         if (thread_info[i].enabled == 0) {
             thread_info[i].enabled = 1;
             break;
@@ -646,7 +761,7 @@ int get_thread_index() {
 }
 
 void *select_and_execute(void *arg) {
-    int i, rv, rlen, les, es, pos_len, old_rlen;
+    int rv, rlen, les, es, pos_len, old_rlen;
     unsigned char buf[10240], *pos;
     int err;
     struct pollfd pf[MAX_SOCKS];
@@ -688,22 +803,27 @@ void *select_and_execute(void *arg) {
     while (run_loop) {
         c_time = getTick();
         es = 0;
-        for (i = 0; i < max_sock; i++)
-            if (s[i] && s[i]->enabled && s[i]->tid == tid) {
-                pf[i].fd = s[i]->sock;
-                pf[i].events = s[i]->events;
+        // One snapshot per iteration: fill, poll, and dispatch
+        // share it so growth mid-loop cannot misalign them.
+        size_t n = std::min(sockets_pool.size(), sockets_pool.capacity());
+        for (size_t index = 0; index < n; ++index) {
+            sockets *ps = sockets_pool[index];
+            pollfd &p = pf[index];
+            if (ps && ps->enabled && ps->tid == tid) {
+                p.fd = ps->sock;
+                p.events = ps->events;
 
-                if (fifo_used(&s[i]->fifo))
-                    pf[i].events |= POLLOUT;
+                if (fifo_used(&ps->fifo))
+                    p.events |= POLLOUT;
 
-                pf[i].revents = 0;
-                s[i]->last_poll = c_time;
+                p.revents = 0;
+                ps->last_poll = c_time;
                 es++;
             } else {
-                pf[i].fd = -1;
-                pf[i].events = pf[i].revents = 0;
+                p.fd = -1;
+                p.events = p.revents = 0;
             }
-        i = -1;
+        }
         if (les == 0 && es == 0 && tid != main_tid) {
             LOG("No enabled sockets for Thread ID %lx name %s ... exiting ",
                 tid, thread_info[thread_index].thread_name);
@@ -713,7 +833,7 @@ void *select_and_execute(void *arg) {
 
         // Poll, retrying if we get interrupted with EINTR
         do {
-            rv = poll(pf, max_sock, select_timeout);
+            rv = poll(pf, n, select_timeout);
         } while (rv < 0 && errno == EINTR);
 
         if (rv < 0) {
@@ -721,9 +841,10 @@ void *select_and_execute(void *arg) {
                 strerror(errno));
             continue;
         } else if (rv > 0) {
-            while (++i < max_sock) {
-                if ((pf[i].fd >= 0) && pf[i].revents) {
-                    sockets *ss = s[i];
+            for (size_t index = 0; index < n; ++index) {
+                pollfd &p = pf[index];
+                if ((p.fd >= 0) && p.revents) {
+                    sockets *ss = sockets_pool[index];
                     if (!ss)
                         continue;
                     if (!ss->enabled)
@@ -731,29 +852,30 @@ void *select_and_execute(void *arg) {
 
                     c_time = getTick();
                     ss->iteration++;
-                    ss->revents = pf[i].revents;
-                    int buffered = fifo_used(&ss->fifo);
+                    ss->revents = p.revents;
+                    size_t buffered = fifo_used(&ss->fifo);
 
-                    DEBUGM("event on socket index %d handle %d type %d "
-                           "buffered %d (poll fd: %d, events: %d, revents: %d)",
-                           i, ss->sock, ss->type, buffered, pf[i].fd,
-                           pf[i].events, pf[i].revents);
+                    DEBUGM(
+                        "event on socket index %d handle %d type %d "
+                        "buffered %zu (poll fd: %d, events: %d, revents: %d)",
+                        ss->id, ss->sock, ss->type, buffered, p.fd, p.events,
+                        p.revents);
 
-                    if ((pf[i].revents & POLLOUT) && buffered) {
-                        LOGM("start flush sock id %d, buffered %d", ss->id,
+                    if ((p.revents & POLLOUT) && buffered) {
+                        LOGM("start flush sock id %d, buffered %zu", ss->id,
                              buffered);
                         flush_socket(ss);
 
-                        if ((pf[i].revents & (~POLLOUT)) == 0) {
+                        if ((p.revents & (~POLLOUT)) == 0) {
                             DEBUGM("Sock %d: No Read event, continuing",
                                    ss->id);
                             continue;
                         }
 
-                        pf[i].revents &= ~POLLOUT;
+                        p.revents &= ~POLLOUT;
                     }
 
-                    if (pf[i].revents & POLLOUT) {
+                    if (p.revents & POLLOUT) {
                         ss->events &= ~POLLOUT;
                     }
                     // use the buffer of the master socket, but the FD and the
@@ -767,6 +889,9 @@ void *select_and_execute(void *arg) {
                     // Hold lock while reading
                     {
                         std::lock_guard<SMutex> lock(master->mutex);
+                        // Deleted since the check above, maybe being refilled
+                        if (!ss->enabled || !master->enabled)
+                            continue;
 
                         if (!master->buf || master->buf == buf) {
                             master->buf = buf;
@@ -779,7 +904,9 @@ void *select_and_execute(void *arg) {
                                 "%d), type "
                                 "%d, lbuf %d, rlen %d, ss->buf = %p, buf %p",
                                 master->sock, ss->id, master->id, master->type,
-                                master->lbuf, master->rlen, master->buf, buf);
+                                master->lbuf, master->rlen,
+                                static_cast<void *>(master->buf),
+                                static_cast<void *>(buf));
                             master->rlen = 0;
                         }
                         rlen = 0;
@@ -790,8 +917,9 @@ void *select_and_execute(void *arg) {
                         old_rlen = master->rlen;
 
                         if (ss->read)
-                            read_ok =
-                                ss->read(ss->sock, pos, pos_len, ss, &rlen);
+                            read_ok = ss->read(ss->sock, pos,
+                                               static_cast<size_t>(pos_len), ss,
+                                               &rlen);
 
                         err = 0;
                         if (!read_ok)
@@ -833,10 +961,14 @@ void *select_and_execute(void *arg) {
                                "action %p",
                                read_ok ? "OK" : "NOK", rlen, master->rlen,
                                master->lbuf, ss->sock, ss->id, master->id,
-                               old_rlen, master->buf, ss->iteration,
-                               master->action);
+                               old_rlen, static_cast<void *>(master->buf),
+                               ss->iteration,
+                               reinterpret_cast<void *>(master->action));
 
-                        if (((master->rlen > 0) || err == EWOULDBLOCK) &&
+                        // EOF (rlen == 0) leaves errno stale, so only a real
+                        // read error (rlen < 0) may dispatch on EWOULDBLOCK.
+                        if (((master->rlen > 0) ||
+                             (rlen < 0 && err == EWOULDBLOCK)) &&
                             master->action && (master->type != TYPE_SERVER))
                             master->action(master);
                     }
@@ -866,7 +998,7 @@ void *select_and_execute(void *arg) {
                         LOG("select_and_execute[%d]: %s on socket %d (sid:%d) "
                             "from %s:%d - "
                             "type %s (%d) errno %d",
-                            i, err_str, ss->sock, ss->sid,
+                            ss->id, err_str, ss->sock, ss->sid,
                             get_sockaddr_host(ss->sa, ra, sizeof(ra)),
                             get_sockaddr_port(ss->sa), types[ss->type & 0x7],
                             ss->type, err);
@@ -878,9 +1010,9 @@ void *select_and_execute(void *arg) {
                             if (ss->err < 10)
                                 continue;
                         }
-                        sockets_del(i);
+                        sockets_del(ss->id);
 
-                        LOG("Delete socket %d done: sid %d", i, ss->sid);
+                        LOG("Delete socket %d done: sid %d", ss->id, ss->sid);
                         continue;
                     }
 
@@ -892,35 +1024,33 @@ void *select_and_execute(void *arg) {
         // out
         c_time = getTick();
         if (rv == 0 || (c_time - lt >= 200)) {
-            sockets *ss;
             lt = c_time;
-            i = -1;
-            while (++i < max_sock) {
-                if ((ss = get_sockets(i)) == NULL || (ss->tid != tid))
+            for (sockets *ss : sockets_pool) {
+                if (ss->tid != tid)
                     continue;
                 if (((ss->timeout_ms > 0) &&
                      (lt - ss->rtime > ss->timeout_ms) &&
                      (fifo_used(&ss->fifo) == 0)) ||
                     (ss->force_close)) {
                     if (ss->timeout && !ss->force_close) {
-                        int rv;
                         if (ss->sock == SOCK_TIMEOUT)
                             ss->rtime = getTick();
                         std::unique_lock<SMutex> lock(ss->mutex);
-                        rv = ss->timeout(ss);
-                        if (rv) {
+                        if (!ss->enabled || !ss->timeout)
+                            continue; // deleted since, maybe being refilled
+                        if (ss->timeout(ss)) {
                             lock.unlock();
-                            sockets_del(i);
+                            sockets_del(ss->id);
                         }
                     } else
-                        sockets_del(i);
+                        sockets_del(ss->id);
                 }
             }
         }
     }
 
     if (tid == main_tid)
-        LOG("The main loop ended, run_loop = %d", run_loop)
+        LOG("The main loop ended, run_loop = %d", run_loop.load())
     else
         add_join_thread(tid);
     thread_info[thread_index].enabled = 0;
@@ -949,14 +1079,6 @@ void sockets_set_close_handle(int id, bool close_handle) {
         ss->close_unix_socket = close_handle;
 }
 
-void sockets_setbuf(int i, char *buf, int len) {
-    sockets *ss = get_sockets(i);
-    if (ss) {
-        ss->buf = (unsigned char *)buf;
-        ss->lbuf = len;
-    }
-}
-
 void sockets_timeout(int i, int t) {
     sockets *ss = get_sockets(i);
     if (ss) {
@@ -970,18 +1092,29 @@ void set_sockets_rtime(int i, int r) {
         ss->rtime = r;
 }
 
+static bool is_stream_socket(sockets *ss) {
+    return ss->type == TYPE_RTSP || ss->type == TYPE_RTP ||
+           ss->type == TYPE_RTCP;
+}
+
 int sockets_del_for_sid(int sid) {
-    int i;
-    sockets *ss;
     if (sid < 0)
         return 0;
-    for (i = 0; i < MAX_SOCKS; i++)
-        if ((ss = get_sockets(i)) && ss->sid >= 0 && ss->type == TYPE_RTSP &&
-            ss->sid == sid) {
+    for (sockets *ss : sockets_pool) {
+        // Only these types carry a stream id in sid (a DVR socket carries
+        // its adapter id). Checked again under the lock.
+        if (!is_stream_socket(ss) || ss->sid != sid)
+            continue;
+        // Only the closing stream's sockets are locked, and only one thread
+        // closes a stream: no other closer holds one while waiting for ours.
+        std::lock_guard<SMutex> lock(ss->mutex);
+        if (ss->enabled && is_stream_socket(ss) && ss->sid == sid) {
             ss->sid =
                 -1; // make sure the stream is not closed in the future to
                     // prevent closing the stream created by another socket
+            ss->close = NULL;
         }
+    }
     return 0;
 }
 
@@ -997,13 +1130,13 @@ void set_socket_new_buffer(int sid, int len) {
 
     buf = ss->buf;
 
-    ss->buf = (uint8_t *)malloc(len);
+    ss->buf = (uint8_t *)malloc(static_cast<size_t>(len));
     if (!ss->buf) {
         ss->buf = buf;
         return;
     }
     ss->lbuf = len;
-    memcpy(ss->buf, buf, ss->rlen);
+    memcpy(ss->buf, buf, static_cast<size_t>(ss->rlen));
     ss->flags = ss->flags | 1;
 }
 
@@ -1018,36 +1151,13 @@ void set_socket_buffer(int sid, uint8_t *buf, int len) {
 
 uint64_t get_allocated_memory() {
     uint64_t allocated_memory = 0;
-    for (int i = 0; i < MAX_SOCKS; i++)
-        if (s[i] && s[i]->fifo.size) {
-            allocated_memory += s[i]->fifo.size;
-        }
-    return allocated_memory;
-}
-
-void free_all_streams();
-void free_all_adapters();
-void free_all_keys();
-
-void free_all() {
-    int i = 0;
-
-    for (i = MAX_SOCKS - 1; i > 0; i--) {
-        if (!s[i])
-            continue;
-        if (s[i]->enabled)
-            sockets_del(i);
-        free_fifo(&s[i]->fifo);
-        free(s[i]->prio_data);
-        if (s[i])
-            delete s[i];
-        s[i] = NULL;
+    size_t n = std::min(sockets_pool.size(), sockets_pool.capacity());
+    for (size_t index = 0; index < n; ++index) {
+        sockets *ss = sockets_pool[index];
+        if (ss && ss->fifo.size)
+            allocated_memory += ss->fifo.size;
     }
-    free_all_streams();
-    free_all_adapters();
-#ifndef DISABLE_DVBAPI
-    free_all_keys();
-#endif
+    return allocated_memory;
 }
 
 void set_socket_send_buffer(int sock, int len) {
@@ -1083,14 +1193,7 @@ void set_socket_receive_buffer(int sock, int len) {
         LOG("receive socket buffer size is %d bytes", len);
 }
 
-void set_socket_pos(int sock, int pos) {
-    sockets *ss = get_sockets(sock);
-    if (!ss)
-        return;
-    ss->rlen = pos;
-}
-
-char *get_sock_shost(int fd, char *dest, int ld) {
+char *get_sock_shost(int fd, char *dest, socklen_t ld) {
     USockAddr sin;
     socklen_t len = sizeof(sin);
     if (getsockname(fd, &sin.sa, &len))
@@ -1114,7 +1217,7 @@ int get_sockaddr_port(USockAddr s) {
     return 0;
 }
 
-char *get_sockaddr_host(USockAddr s, char *dest, int ld) {
+char *get_sockaddr_host(USockAddr s, char *dest, socklen_t ld) {
     void *p = (void *)&s.sin.sin_addr;
     dest[0] = 0;
     memset(dest, 0, ld);
@@ -1158,25 +1261,25 @@ pthread_t get_socket_thread(int s_id) {
 #define DEFAULT_LOG LOG_SOCKET
 
 #if defined(__APPLE__) || defined(__SH4__) || defined(NEEDS_SENDMMSG_SHIM)
-int sendmmsg0(int rsock, struct mmsghdr *msg, int len, int t) {
-    int i;
-    for (i = 0; i < len; i++)
-        writev(rsock, msg[i].msg_hdr.msg_iov, msg[i].msg_hdr.msg_iovlen);
-    return len;
+int sendmmsg0(int rsock, struct mmsghdr *msg, unsigned int len) {
+    for (unsigned int i = 0; i < len; i++)
+        writev(rsock, msg[i].msg_hdr.msg_iov,
+               static_cast<int>(msg[i].msg_hdr.msg_iovlen));
+    return static_cast<int>(len);
 }
-#define sendmmsg(a, b, c, d) sendmmsg0(a, b, c, d)
+#define sendmmsg(a, b, c, d) sendmmsg0(a, b, c)
 #endif
 
 int writev_udp(int rsock, struct iovec *iov, int iiov) {
     struct mmsghdr msg[1024];
-    int i, j = 0, last_i = 0, retval, total_iov = 0;
-    int total_len = 0;
+    int i, j = 0, last_i = 0, retval;
+    size_t total_iov = 0, total_len = 0;
     memset(msg, 0, sizeof(msg));
 
     for (i = 0; i < iiov; i++) {
         if (iov[i].iov_len < 188) {
             if (j > 0)
-                msg[j - 1].msg_hdr.msg_iovlen = i - last_i;
+                msg[j - 1].msg_hdr.msg_iovlen = static_cast<size_t>(i - last_i);
 
             msg[j].msg_hdr.msg_iov = iov + i;
             last_i = i;
@@ -1184,8 +1287,8 @@ int writev_udp(int rsock, struct iovec *iov, int iiov) {
         }
     }
     if (j > 0)
-        msg[j - 1].msg_hdr.msg_iovlen = i - last_i;
-    retval = sendmmsg(rsock, msg, j, 0);
+        msg[j - 1].msg_hdr.msg_iovlen = static_cast<size_t>(i - last_i);
+    retval = sendmmsg(rsock, msg, static_cast<unsigned int>(j), 0);
     if (retval == -1)
         LOG("sendmmsg(): errno %d: %s", errno, strerror(errno))
     else if (retval != j)
@@ -1193,9 +1296,9 @@ int writev_udp(int rsock, struct iovec *iov, int iiov) {
 
     for (i = 0; i < retval; i++)
         total_iov += msg[i].msg_hdr.msg_iovlen;
-    for (i = 0; i < total_iov; i++)
-        total_len += iov[i].iov_len;
-    return total_len;
+    for (size_t k = 0; k < total_iov; k++)
+        total_len += iov[k].iov_len;
+    return static_cast<int>(total_len);
 }
 
 // returns -1 or -EWOULDBLOCK
@@ -1207,17 +1310,17 @@ int my_writev(sockets *s, struct iovec *iov, int iiov) {
 
     len = 0;
     for (i = 0; i < iiov; i++)
-        len += iov[i].iov_len;
+        len += static_cast<int>(iov[i].iov_len);
 
     DEBUGM("start writev handle %d, iiov %d, len %d", s->sock, iiov, len);
     if (opts.log & DEFAULT_LOG)
         stime = getTick();
 
     if (s->sock > 0) {
-        if (s->type == TYPE_UDP && len > 1450)
+        if ((s->type == TYPE_UDP || s->type == TYPE_RTP) && len > 1450)
             rv = writev_udp(s->sock, iov, iiov);
         else
-            rv = writev(s->sock, iov, iiov);
+            rv = static_cast<int>(writev(s->sock, iov, iiov));
     }
     _errno = errno;
 
@@ -1263,14 +1366,27 @@ int my_writev(sockets *s, struct iovec *iov, int iiov) {
     return rv;
 }
 
+// Replies queued behind stream data; a client that never reads stops here
+#define MAX_PRIO_DATA (1024 * 1024)
+
 int socket_enque_highprio(sockets *s, struct iovec *iov, int iovcnt) {
-    int len = 0, i, pos = 0;
+    int i;
+    size_t len = 0, pos = 0;
     for (i = 0; i < iovcnt; i++)
         len += iov[i].iov_len;
 
     pos = s->prio_data_len;
-    if (!s->prio_data)
-        s->prio_data = (uint8_t *)malloc(20480);
+    if (len > MAX_PRIO_DATA - pos) {
+        LOG("sock %d: dropping %zu bytes of high priority data, %zu queued",
+            s->id, len, pos);
+        return -1;
+    }
+    uint8_t *data = (uint8_t *)realloc(s->prio_data, pos + len);
+    if (!data) {
+        LOG("sock %d: no memory to queue %zu bytes", s->id, len);
+        return -1;
+    }
+    s->prio_data = data;
 
     for (i = 0; i < iovcnt; i++) {
         memcpy(s->prio_data + pos, iov[i].iov_base, iov[i].iov_len);
@@ -1285,13 +1401,13 @@ int socket_enque_highprio(sockets *s, struct iovec *iov, int iovcnt) {
 //   -  0x24 0x01 [len len] 0x80 0xC8
 int find_next_rtsp_header(SFIFO *fifo) {
     uint64_t offset = fifo->read_index;
-    while (offset < fifo->write_index - 8) {
+    while (offset + 8 <= fifo->write_index) {
         if ((((fifo_peek_32(fifo, offset) & 0xFFFF0000) == 0x24000000) &&
              (fifo_peek_32(fifo, offset + 4) & 0xFFFF0000) == 0x80210000))
-            return offset - fifo->read_index;
+            return static_cast<int>(offset - fifo->read_index);
         if ((((fifo_peek_32(fifo, offset) & 0xFFFF0000) == 0x24010000) &&
              (fifo_peek_32(fifo, offset + 4) & 0xFFFF0000) == 0x80C80000))
-            return offset - fifo->read_index;
+            return static_cast<int>(offset - fifo->read_index);
         offset++;
     }
     return -1;
@@ -1299,13 +1415,13 @@ int find_next_rtsp_header(SFIFO *fifo) {
 
 // copies the data from a iov structure to the fifo, starting with offset
 // if offset is 0 the entire data is copied.
-int copy_iovec_to_fifo(SFIFO *fifo, u_int32_t offset, struct iovec *iov,
+int copy_iovec_to_fifo(SFIFO *fifo, size_t offset, struct iovec *iov,
                        int iovcnt) {
-    int len = 0, i;
-    int64_t available;
+    int i;
+    size_t len = 0, available;
     int size = opts.max_sbuf * 1048576;
 
-    if (create_fifo(fifo, size))
+    if (create_fifo(fifo, static_cast<size_t>(size)))
         LOG_AND_RETURN(0, "Unable to allocate the FIFO with size %d", size);
     available = fifo_available(fifo);
 
@@ -1321,7 +1437,7 @@ int copy_iovec_to_fifo(SFIFO *fifo, u_int32_t offset, struct iovec *iov,
         }
         offset = (offset > iov[i].iov_len) ? offset - iov[i].iov_len : 0;
     }
-    return available - fifo_available(fifo);
+    return static_cast<int>(available - fifo_available(fifo));
 }
 
 // if we need the user tuned to a new freq, drop all the data that is in
@@ -1333,9 +1449,10 @@ void flush_enqued_data_if_neededf_needed(sockets *s) {
 
     int off = find_next_rtsp_header(&s->fifo);
     if (off >= 0) {
+        uint64_t end = s->fifo.read_index + static_cast<uint64_t>(off);
         LOG("sock %d dropping %jd enqueued bytes (offset %d)", s->id,
-            s->fifo.write_index - (s->fifo.read_index + off), off);
-        s->fifo.write_index = s->fifo.read_index + off;
+            s->fifo.write_index - end, off);
+        s->fifo.write_index = end;
     }
     s->flush_enqued_data = 0;
 }
@@ -1353,7 +1470,7 @@ int sockets_writev_prio(int sock_id, struct iovec *iov, int iovcnt,
     if (!s)
         return -1;
     for (i = 0; i < iovcnt; i++)
-        len += iov[i].iov_len;
+        len += static_cast<int>(iov[i].iov_len);
     if (len == 0)
         return 0;
 
@@ -1385,7 +1502,7 @@ int sockets_writev_prio(int sock_id, struct iovec *iov, int iovcnt,
     if (!copied) {
         if ((s->overflow == 0) || (opts.log & DEFAULT_LOG))
             LOG("Insufficient bandwidth: sock %d: overflow %d bytes, total "
-                "%.1f MB, len %d, offset %d, rv %d, available %d",
+                "%.1f MB, len %d, offset %d, rv %d, available %zu",
                 s->id, len - offset, s->overflow / 1048576.0, len, offset, rv,
                 fifo_available(&s->fifo));
         s->overflow += len - offset;
@@ -1396,24 +1513,24 @@ int sockets_writev_prio(int sock_id, struct iovec *iov, int iovcnt,
     if (copied + offset != len)
         LOG("Unhandled sock %d data: copied %d offset %d len %d", s->id, copied,
             offset, len);
-    LOGM("got %d bytes, offset %d, rv %d, buffered %d bytes - used %d", len,
+    LOGM("got %d bytes, offset %d, rv %d, buffered %d bytes - used %zu", len,
          offset, rv, copied, fifo_used(&s->fifo));
     s->buffered_bytes += copied;
     buffered_bytes += copied;
     return offset;
 }
 
-int sockets_write(int sock_id, void *buf, int len) {
+int sockets_write(int sock_id, void *buf, size_t len) {
     struct iovec iov[1];
     iov[0].iov_base = buf;
     iov[0].iov_len = len;
     return sockets_writev(sock_id, iov, 1);
 }
 
-int flush_socket_all(sockets *s, int used) {
+int flush_socket_all(sockets *s, size_t used) {
     struct iovec iov[2];
     int i = 0, rv = 0;
-    uint64_t ctime = getTick();
+    int64_t ctime = getTick();
 
     if (used == 0)
         return 0;
@@ -1421,7 +1538,7 @@ int flush_socket_all(sockets *s, int used) {
     iov[0].iov_len = fifo_peek(&s->fifo, &iov[0].iov_base, used, 0);
     i = 1;
     // the entire FIFO can be read using 2 pointers
-    if (iov[0].iov_len < (uint32_t)used) {
+    if (iov[0].iov_len < used) {
         iov[1].iov_len = fifo_peek(&s->fifo, &iov[1].iov_base,
                                    used - iov[0].iov_len, iov[0].iov_len);
         i++;
@@ -1430,9 +1547,9 @@ int flush_socket_all(sockets *s, int used) {
 
     if (rv <= 0)
         return rv;
-    fifo_skip_bytes(&s->fifo, rv);
+    fifo_skip_bytes(&s->fifo, static_cast<size_t>(rv));
 
-    LOGM("SOCK %d: flushed %d (out of %d) bytes in %jd "
+    LOGM("SOCK %d: flushed %d (out of %zu) bytes in %jd "
          "ms",
          s->id, rv, used, getTick() - ctime);
 
@@ -1441,12 +1558,12 @@ int flush_socket_all(sockets *s, int used) {
 
 int flush_socket_prio(sockets *s) {
     struct iovec iov[2];
-    uint64_t ctime = getTick();
+    int64_t ctime = getTick();
     int rv = 0;
     int left = find_next_rtsp_header(&s->fifo);
     memset(iov, 0, sizeof(iov));
     if (left > 0) {
-        if ((rv = flush_socket_all(s, left)) >= 0)
+        if ((rv = flush_socket_all(s, static_cast<size_t>(left))) >= 0)
             left -= rv;
     }
 
@@ -1459,21 +1576,23 @@ int flush_socket_prio(sockets *s) {
     iov[0].iov_base = s->prio_data;
     iov[0].iov_len = s->prio_data_len;
     rv = my_writev(s, iov, 1);
-    LOG("sock %d, flushed %d bytes of priority data from %d", s->id, rv,
+    LOG("sock %d, flushed %d bytes of priority data from %zu", s->id, rv,
         s->prio_data_len);
     if (rv <= 0)
         return 1;
-    if ((rv > 0) && (rv != s->prio_data_len)) {
-        LOG("sock %d incomplete priority data write %d left %d in %jd ms",
-            s->id, rv, s->prio_data_len - rv, getTick() - ctime);
-        memmove(s->prio_data, s->prio_data + rv, s->prio_data_len - rv);
-        s->prio_data_len -= rv;
+    size_t sent = static_cast<size_t>(rv);
+    if (sent != s->prio_data_len) {
+        LOG("sock %d incomplete priority data write %d left %zu in %jd ms",
+            s->id, rv, s->prio_data_len - sent, getTick() - ctime);
+        memmove(s->prio_data, s->prio_data + rv, s->prio_data_len - sent);
+        s->prio_data_len -= sent;
         return 1;
     }
     s->prio_data_len = 0;
 
     if (s->force_close && (fifo_used(&s->fifo) == 0)) {
-        LOGM("SOCK %d: set timeout_ms to 1 from %d", s->id, s->timeout_ms);
+        LOGM("SOCK %d: set timeout_ms to 1 from %d", s->id,
+             s->timeout_ms.load());
         s->timeout_ms = 1;
     }
     return rv;
@@ -1481,6 +1600,8 @@ int flush_socket_prio(sockets *s) {
 
 int flush_socket(sockets *s) {
     std::lock_guard<SMutex> lock(s->mutex);
+    if (!s->enabled) // deleted since the caller found it
+        return 0;
     flush_enqued_data_if_neededf_needed(s);
     if (s->force_close || s->prio_data_len) {
         return flush_socket_prio(s);
@@ -1504,6 +1625,8 @@ int sockets_set_handle(int sock_id, int new_handle) {
     }
 
     std::lock_guard<SMutex> lock(s->mutex);
+    if (!s->enabled) // deleted since get_sockets()
+        return -1;
     int old_handle = s->sock;
     s->sock = new_handle;
     LOG("sockets_set_handle: socket id %d, old handle %d -> new handle %d",
@@ -1527,15 +1650,6 @@ void set_socket_dscp(int id, int dscp, int prio) {
 #endif
 }
 
-void sockets_set_opaque(int id, void *opaque, void *opaque2, void *opaque3) {
-    sockets *s = get_sockets(id);
-    if (s) {
-        s->opaque = opaque;
-        s->opaque2 = opaque2;
-        s->opaque3 = opaque3;
-    }
-}
-
 // does not flush all the buffers before close, but ensures the socket will be
 // closed regardless of the result of the timeout function
 
@@ -1555,7 +1669,7 @@ void sockets_set_master(int slave, int master) {
             slave, master);
         return;
     }
-    s->tid = m->tid;
+    s->tid = m->tid.load();
     s->master = master;
-    LOG("sock %d is master for sock %d", s->master, s->id);
+    LOG("sock %d is master for sock %d", master, s->id);
 }

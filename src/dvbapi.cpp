@@ -24,6 +24,7 @@
 #include "api/variables.h"
 #include "dvb.h"
 #include "minisatip.h"
+#include "newcamd.h"
 #include "pmt.h"
 #include "socketworks.h"
 #include "tables.h"
@@ -32,6 +33,8 @@
 #include "utils/ticks.h"
 
 #include <arpa/inet.h>
+#include <array>
+#include <atomic>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -39,6 +42,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <ranges>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,46 +56,90 @@
 
 #define DEFAULT_LOG LOG_DVBAPI
 
-int dvbapi_sock = -1;
-int sock;
-int dvbapi_is_enabled = 0;
+// Descramble watchdog timings (ms)
+constexpr int64_t DVBAPI_STALL_MS = 3000;     // scrambled packets, no decrypt
+constexpr int64_t DVBAPI_KEY_GRACE_MS = 5000; // a new key waits for its CWs
+constexpr int64_t DVBAPI_SCRAMBLED_RECENT_MS = 2000; // still scrambled
+// Per PMT id, under its PMT lock: each restart without a decrypt since
+// doubles the grace of the next key, up to 320 s
+struct DvbapiWatchdog {
+    int64_t decrypt_ok;
+    int restarts;
+};
+static std::array<DvbapiWatchdog, MAX_PMT> watchdog;
+
+// Read by the adapter threads, written by the socket thread
+std::atomic<int> dvbapi_sock{-1};
+std::atomic<int> sock{0};
+std::atomic<int> dvbapi_is_enabled{0};
+std::atomic<int> network_mode{1};
+std::atomic<int> dvbapi_ca{-1};
 int enabledKeys = 0;
-int network_mode = 1;
 int dvbapi_protocol_version = DVBAPI_PROTOCOL_VERSION;
-int dvbapi_ca = -1;
 int oscam_version;
 
-uint64_t dvbapi_last_close = 0;
+int64_t dvbapi_last_close = 0;
 
-SKey *keys[MAX_KEYS];
-SMutex keys_mutex;
+SegmentedPool<SKey *, KEYS_BUCKETS, MAX_KEYS> keys;
 unsigned char read_buffer[8192];
 extern char *listmgmt_str[];
 
+// Single write() is kernel-atomic; the failure close is idempotent.
 #define TEST_WRITE(a, xlen)                                                    \
     {                                                                          \
-        int x;                                                                 \
-        std::lock_guard<SMutex> lock(keys_mutex);                              \
+        ssize_t x;                                                             \
         if ((x = (a)) != (xlen)) {                                             \
-            LOG("write to dvbapi socket failed (%d out of %d), closing "       \
+            LOG("write to dvbapi socket failed (%zd out of %d), closing "      \
                 "socket %d, "                                                  \
                 "errno %d, error: %s",                                         \
-                x, (int)xlen, sock, errno, strerror(errno));                   \
+                x, (int)xlen, sock.load(), errno, strerror(errno));            \
             dvbapi_close_socket();                                             \
         }                                                                      \
     }
 
 static inline SKey *get_key(int i) {
-    if (i < 0 || i >= MAX_KEYS || !keys[i] || !keys[i]->enabled)
+    if (i < 0 || i >= MAX_KEYS)
         return NULL;
-    return keys[i];
+    SKey *k = keys[static_cast<size_t>(i)];
+    if (!k || !k->enabled)
+        return NULL;
+    return k;
 }
 
+// Callers may hold an adapter lock: let the socket's own thread close it,
+// dvbapi_close() resets the state
 void dvbapi_close_socket() {
-    sockets_del(dvbapi_sock);
-    sock = 0;
-    dvbapi_sock = -1;
     dvbapi_is_enabled = 0;
+    sockets_force_close(dvbapi_sock);
+}
+
+// The adapter threads take ad->mutex before k->mutex. Lock the adapter of
+// key k_id the same way; both locks stay free when the key is gone.
+static void lock_key_adapter(int k_id, std::unique_lock<SMutex> &ad_lock,
+                             std::unique_lock<SMutex> &klock) {
+    for (;;) {
+        SKey *k = get_key(k_id);
+        if (!k)
+            return;
+        klock = std::unique_lock<SMutex>(k->mutex);
+        if (!k->enabled) {
+            klock.unlock();
+            return;
+        }
+        int aid = k->adapter;
+        adapter *ad = get_adapter_nw(aid);
+        if (!ad)
+            return;
+        klock.unlock();
+        ad_lock = std::unique_lock<SMutex>(ad->mutex);
+        klock.lock();
+        k = get_key(k_id);
+        if (k && k->enabled && k->adapter == aid)
+            return;
+        // key vanished or moved adapters: drop both and retry
+        klock.unlock();
+        ad_lock.unlock();
+    }
 }
 
 int get_index_for_filter(SKey *k, int filter) {
@@ -111,21 +159,19 @@ int get_index_for_filter(SKey *k, int filter) {
 
 int dvbapi_reply(sockets *s) {
     unsigned char *b = s->buf;
-    SKey *k;
     int change_endianness = 0;
     unsigned int op;
     int _pid;
-    int k_id, a_id = 0, pos = 0;
+    int a_id = 0, pos = 0;
     int demux, filter;
 
     if (s->rlen == 0) {
         send_client_info(s);
         return 0;
     }
-    std::lock_guard<SMutex> lock(keys_mutex);
 
     while (pos < s->rlen) {
-        int op1;
+        unsigned int op1;
         b = s->buf + pos;
         copy32r(op, b, 0);
         op1 = op & 0xFFFFFF;
@@ -154,6 +200,12 @@ int dvbapi_reply(sockets *s) {
         // %02X %02X %02X %02X %02X", s->sock, s->rlen, pos, op, b[4], b[0],
         // b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10]);
 
+        // SET_FILTER and DMX_STOP change the adapter's pids (update_pids(),
+        // del_filter()); the others take just their key lock below.
+        std::unique_lock<SMutex> ad_lock, key_lock;
+        if (op == DVBAPI_DMX_SET_FILTER || op == DVBAPI_DMX_STOP)
+            lock_key_adapter(b[4] - opts.dvbapi_offset, ad_lock, key_lock);
+
         switch (op) {
 
         case DVBAPI_SERVER_INFO: {
@@ -163,13 +215,13 @@ int dvbapi_reply(sockets *s) {
             dvbapi_copy16r(dvbapi_protocol_version, b, 4);
             char *oscam_version_str = strstr((char *)b + 7, "build r");
             if (oscam_version_str)
-                oscam_version = map_intd(oscam_version_str + 7, NULL, 0);
+                oscam_version = parse_int(oscam_version_str + 7);
             LOG("dvbapi: server version %d, build %d, found, name = %s",
                 dvbapi_protocol_version, oscam_version, b + 7);
             if (dvbapi_protocol_version > DVBAPI_PROTOCOL_VERSION)
                 dvbapi_protocol_version = DVBAPI_PROTOCOL_VERSION;
             dvbapi_is_enabled = 1;
-            pos = 6 + strlen((const char *)b + 6) + 1;
+            pos = static_cast<int>(6 + strlen((const char *)b + 6) + 1);
             if (oscam_version > 0 && oscam_version < 11533) {
                 LOG0(
                     "Oscam build %d (< 11553) is not supported after minisatip "
@@ -190,11 +242,9 @@ int dvbapi_reply(sockets *s) {
             pos += 65;
             dvbapi_copy16r(_pid, b, 7);
             _pid &= 0x1FFF;
-            k_id = b[4] - opts.dvbapi_offset;
+            int k_id = b[4] - opts.dvbapi_offset;
             k = get_key(k_id);
             a_id = -1;
-            if (k)
-                a_id = k->adapter;
             demux = b[5];
             filter = b[6];
             i = -1;
@@ -215,6 +265,10 @@ int dvbapi_reply(sockets *s) {
                  b[29]);
 
             if (k) {
+                std::lock_guard<SMutex> klock(k->mutex);
+                if (!k->enabled)
+                    break;
+                a_id = k->adapter;
                 int new_filter_id = -1, fpos = -1;
 
                 for (i = 0; i < MAX_KEY_FILTERS; i++)
@@ -231,6 +285,17 @@ int dvbapi_reply(sockets *s) {
                                           (void *)k, FILTER_ADD_REMOVE | isEMM,
                                           b + 9, b + 25);
                     i = get_index_for_filter(k, -1);
+                    if (i >= 0 && fid >= 0) {
+                        k->filter_id[i] = fid;
+                        k->filter[i] = filter;
+                        k->demux[i] = demux;
+                        k->pid[i] = _pid;
+                        k->ecm_parity[i] = -1;
+                        k->ecms++;
+                        update_pids(a_id);
+                    } else
+                        LOG("dvbapi: DMX_SET_FILTER failed, fid %d, index %d",
+                            fid, i);
                 } else {
                     LOG("dvbapi: filter for pid %d and key %d already exists, "
                         "fid %d",
@@ -244,26 +309,19 @@ int dvbapi_reply(sockets *s) {
                     break;
                 }
             }
-            if (i >= 0 && fid >= 0 && k) {
-                k->filter_id[i] = fid;
-                k->filter[i] = filter;
-                k->demux[i] = demux;
-                k->pid[i] = _pid;
-                k->ecm_parity[i] = -1;
-                k->ecms++;
-                update_pids(a_id);
-            } else if (not_found)
-                LOG("dvbapi: DMX_SET_FILTER failed, fid %d, index %d", fid, i);
             break;
         }
         case DVBAPI_DMX_STOP: {
             int i;
-            k_id = b[4] - opts.dvbapi_offset;
+            int k_id = b[4] - opts.dvbapi_offset;
             demux = b[5];
             filter = b[6];
             pos += 9;
-            k = get_key(k_id);
+            SKey *k = get_key(k_id);
             if (!k)
+                break;
+            std::lock_guard<SMutex> klock(k->mutex);
+            if (!k->enabled)
                 break;
             a_id = k->adapter;
             dvbapi_copy16r(_pid, b, 7) _pid &= 0x1FFF;
@@ -305,7 +363,10 @@ int dvbapi_reply(sockets *s) {
             dvbapi_copy32r(parity, b, 9);
             cw = b + 13;
             k = get_key(k_id);
-            if (k && (parity < 2)) {
+            if (k && parity >= 0 && parity < 2) {
+                std::lock_guard<SMutex> klock(k->mutex);
+                if (!k->enabled)
+                    break;
                 int correct = (((cw[0] + cw[1] + cw[2]) & 0xFF) == cw[3]) &&
                               (((cw[4] + cw[5] + cw[6]) & 0xFF) == cw[7]);
 
@@ -318,19 +379,28 @@ int dvbapi_reply(sockets *s) {
                     k_id, parity, index, k->algo, correct ? "OK" : "NOK", cw[0],
                     cw[1], cw[2], cw[3], cw[4], cw[5], cw[6], cw[7]);
 
-                send_cw(k->pmt_id, k->algo, parity, cw, NULL, 0, &k->icam_ecm);
+                send_cw(k->pmt_id, k->is_icam ? CA_ALGO_DVBCSA_ICAM : k->algo,
+                        parity, cw, NULL, 0, &k->icam_ecm);
             } else
                 LOG("dvbapi: invalid DVBAPI_CA_SET_DESCR, key %d parity %d, k "
                     "%p, "
                     "index %d, CW: %02X %02X %02X %02X %02X %02X %02X %02X",
-                    k_id, parity, k, index, cw[0], cw[1], cw[2], cw[3], cw[4],
-                    cw[5], cw[6], cw[7]);
+                    k_id, parity, static_cast<void *>(k), index, cw[0], cw[1],
+                    cw[2], cw[3], cw[4], cw[5], cw[6], cw[7]);
             break;
         }
 
         case DVBAPI_ECM_INFO: {
             int pos1 = s->rlen - pos;
             SKey *k = get_key(b[4] - opts.dvbapi_offset);
+            std::unique_lock<SMutex> klock;
+            if (k) {
+                klock = std::unique_lock<SMutex>(k->mutex);
+                if (!k->enabled) {
+                    klock.unlock();
+                    k = nullptr;
+                }
+            }
             unsigned char cardsystem[255];
             unsigned char reader[255];
             unsigned char from[255];
@@ -390,6 +460,9 @@ int dvbapi_reply(sockets *s) {
             k = get_key(k_id);
             if (!k)
                 break;
+            std::lock_guard<SMutex> klock(k->mutex);
+            if (!k->enabled)
+                break;
             set_algo(k, algo, mode);
             break;
         }
@@ -408,31 +481,31 @@ int dvbapi_reply(sockets *s) {
     return 0;
 }
 
-int dvbapi_send_pmt(SKey *k, int cmd_id) {
+// Caller holds pmt->mutex of k's PMT: it walks stream_pids/CA tables.
+int dvbapi_send_pmt(SKey *k, uint8_t cmd_id, int force) {
     unsigned char buf[2500];
     int len;
-    int listmgmt = CLM_UPDATE;
-    std::lock_guard<SMutex> lock(keys_mutex);
+    uint8_t listmgmt = CLM_UPDATE;
+    std::lock_guard<SMutex> lock(k->mutex);
     SPMT *pmt = get_pmt(k->pmt_id);
     if (!pmt)
         return 1;
 
     adapter *ad = get_adapter(k->adapter);
     int demux = 0;
-    int adapter = 0;
+    int adapter_index = 0;
     if (network_mode) {
         demux = k->id + opts.dvbapi_offset;
-        adapter = k->id + opts.dvbapi_offset;
+        adapter_index = k->id + opts.dvbapi_offset;
     } else if (ad) {
         demux = ad->fn;
-        adapter = ad->pa;
+        adapter_index = ad->pa;
     }
 
     if (cmd_id == CMD_ID_OK_DESCRAMBLING) {
         listmgmt = CLM_ONLY;
-        int i;
-        for (i = 0; i < MAX_KEYS; i++)
-            if (keys[i] && i != k->id && keys[i]->enabled)
+        for (SKey *o : keys)
+            if (o->id != k->id)
                 listmgmt = CLM_ADD;
     }
     memset(buf, 0, sizeof(buf));
@@ -440,31 +513,35 @@ int dvbapi_send_pmt(SKey *k, int cmd_id) {
     copy16(buf, 7, k->sid);
     buf[9] = 1;
     k->demux_index = demux;
-    k->adapter_index = adapter;
+    k->adapter_index = adapter_index;
 
     buf[12] = cmd_id;
 
     copy16(buf, 13, 0x8301); // adapter_device_descriptor, works only in
                              // newer versions (> 11500)
-    buf[15] = adapter;
+    buf[15] = static_cast<unsigned char>(adapter_index);
     copy16(buf, 16, 0x8402); // pmt_pid_descriptor
     copy16(buf, 18, pmt->pid);
 
     copy16(buf, 20, 0x8601); // demux_id_descriptor
-    buf[22] = demux;
+    buf[22] = static_cast<unsigned char>(demux);
 
     copy16(buf, 23, 0x8701); // ca_device_descriptor (caX)
-    buf[25] = demux;
+    buf[25] = static_cast<unsigned char>(demux);
 
-    len =
-        26 + pmt_add_ca_descriptor(pmt, buf + 26, dvbapi_ca); // CA description
+    len = 26 + pmt_add_ca_descriptor(pmt, buf + 26, sizeof(buf) - 26,
+                                     dvbapi_ca); // CA description
 
     // Pids associated with the PMT
     copy16(buf, 10, len - 12);
 
     for (const auto &stream_pid : pmt->stream_pids) {
+        if (len + 5 > (int)sizeof(buf)) {
+            LOG("Key %d truncating stream list, dvbapi buffer full", k->id);
+            break;
+        }
         len += 5;
-        int type = stream_pid.type;
+        uint8_t type = stream_pid.type;
         int pid = stream_pid.pid;
         buf[len - 5] = type;
         copy16(buf, len - 4, pid);
@@ -475,66 +552,88 @@ int dvbapi_send_pmt(SKey *k, int cmd_id) {
 
     copy16(buf, 4, len - 6);
 
+    // List-management is framing, not content: hash with it zeroed
+    // so ONLY->ADD flips alone do not force a re-send.
+    buf[6] = 0;
+    uint32_t hash = crc_32(buf, len);
     buf[6] = listmgmt;
+    if (!force && k->capmt_hash_valid && hash == k->capmt_hash) {
+        LOG("dvbapi key %d: PMT %d update, CAPMT unchanged (%08X), not "
+            "re-sending",
+            k->id, k->pmt_id, hash);
+        return 0;
+    }
     if (sock > 0) {
         LOG("Sending pmt %d to dvbapi server for pid %d, Channel ID %04X, key "
             "%d, "
             "adapter %d, demux %d, using socket %d (%s)",
-            k->pmt_id, k->pmt_pid, k->sid, k->id, adapter, demux, sock,
-            listmgmt_str[listmgmt]);
-        TEST_WRITE(write(sock, buf, len), len);
+            k->pmt_id, k->pmt_pid, k->sid, k->id, adapter_index, demux,
+            sock.load(), listmgmt_str[listmgmt]);
+        TEST_WRITE(write(sock, buf, static_cast<size_t>(len)), len);
+        // TEST_WRITE closes the socket on short write: baseline the
+        // hash only when the bytes went out.
+        if (sock > 0) {
+            k->capmt_hash = hash;
+            k->capmt_hash_valid = 1;
+        }
     }
     return 0;
 }
 
 int dvbapi_close(sockets *s) {
-    int i;
     LOG("requested dvbapi close for sock %d, sock_id %d", s->id, s->sock);
     sock = -1;
+    dvbapi_sock = -1;
     dvbapi_is_enabled = 0;
-    SKey *k;
-    for (i = 0; i < MAX_KEYS; i++)
-        if (keys[i] && keys[i]->enabled) {
-            k = get_key(i);
-            if (!k)
-                continue;
-            keys_del(i);
-        }
+    // Hold the adapter (keys_del reaches update_pids via del_filter),
+    // not the key: keys_del takes it, and may need pmt->mutex first.
+    for (int i : std::views::iota(0, MAX_KEYS)) {
+        std::unique_lock<SMutex> ad_lock, klock;
+        lock_key_adapter(i, ad_lock, klock);
+        if (klock.owns_lock())
+            klock.unlock();
+        keys_del(i);
+    }
 
     unregister_dvbapi();
     return 0;
 }
 
-int dvbapi_timeout(sockets *s) {
+int dvbapi_timeout(sockets *) {
     //    if (!enabledKeys)
     //        return 1; // close dvbapi connection
     return 0;
 }
 
 int is_adapter_active() {
-    extern adapter *a[];
-    int i, active_adapters = 0;
-    for (i = 0; i < MAX_ADAPTERS; i++)
-        if (a[i] && a[i]->enabled) {
+    int active_adapters = 0;
+    for (adapter *ad : a)
+        if (ad && ad->enabled) {
             active_adapters = 1;
             break;
         }
     return active_adapters;
 }
 
-int connect_dvbapi(void *arg) {
+int connect_dvbapi(void *) {
     if ((sock > 0) && dvbapi_is_enabled) // already connected
     {
-        int i;
         int64_t ctime = getTick();
 
-        for (i = 0; i < MAX_KEYS; i++) {
-            if (network_mode && keys[i] && keys[i]->enabled &&
-                (keys[i]->ecms == 0) && (keys[i]->last_dmx_stop > 0) &&
-                (ctime - keys[i]->last_dmx_stop > 3000)) {
-                int pmt_id = keys[i]->pmt_id, adapter_id = keys[i]->adapter;
+        // Index-driven: every slot is locked, including empty ones.
+        for (int i : std::views::iota(0, MAX_KEYS)) {
+            // keys_del() and close_pmt_for_ca() change the key's adapter
+            std::unique_lock<SMutex> ad_lock, klock;
+            lock_key_adapter(i, ad_lock, klock);
+            SKey *k = get_key(i);
+            if (!k || !klock.owns_lock())
+                continue;
+            if (network_mode && k->enabled && (k->ecms == 0) &&
+                (k->last_dmx_stop > 0) && (ctime - k->last_dmx_stop > 3000)) {
+                int pmt_id = k->pmt_id, adapter_id = k->adapter;
                 LOG("Key %d active but no active filter, closing ", i);
                 keys_del(i);
+                klock.unlock();
 
                 // resent the PMT if the decrypting stops
                 SPMT *pmt = get_pmt(pmt_id);
@@ -562,7 +661,8 @@ int connect_dvbapi(void *arg) {
             network_mode = 0;
             sock = connect_local_socket(opts.dvbapi_host, 1);
         } else
-            sock = tcp_connect(opts.dvbapi_host, opts.dvbapi_port, NULL, 0);
+            sock = tcp_connect_src(opts.dvbapi_host, opts.dvbapi_port, NULL, 0,
+                                   bind_dev_ip());
         if (sock < 0) {
             LOG_AND_RETURN(0, "%s: connect to %s failed", __FUNCTION__,
                            opts.dvbapi_host);
@@ -594,9 +694,9 @@ void send_client_info(sockets *s) {
     unsigned char len;
     memset(buf, 0, sizeof(buf));
     copy32(buf, 0, DVBAPI_CLIENT_INFO);
-    copy16(buf, 4, dvbapi_protocol_version) len =
-        sprintf(buf + 7, "%s/%s", app_name, version);
-    buf[6] = len;
+    copy16(buf, 4, dvbapi_protocol_version) len = static_cast<unsigned char>(
+        sprintf(buf + 7, "%s/%s", app_name, app_version));
+    buf[6] = static_cast<char>(len);
     dvbapi_is_enabled = 1;
     TEST_WRITE(write(s->sock, buf, len + 7), len + 7);
 }
@@ -604,7 +704,7 @@ void send_client_info(sockets *s) {
 int send_ecm(int filter_id, unsigned char *b, int len, void *opaque) {
     SKey *k = NULL;
     SFilter *f;
-    SPMT *pmt, *master;
+    SPMT *pmt;
     uint8_t buf[1600];
     int i, pid;
     int filter, demux;
@@ -623,6 +723,10 @@ int send_ecm(int filter_id, unsigned char *b, int len, void *opaque) {
     if (!k || !k->enabled)
         LOG_AND_RETURN(0, "%s: key is null pid %d and filter %d", __FUNCTION__,
                        pid, filter_id);
+    std::lock_guard<SMutex> klock(k->mutex);
+    if (!k->enabled)
+        LOG_AND_RETURN(0, "%s: key is null pid %d and filter %d", __FUNCTION__,
+                       pid, filter_id);
     pmt = get_pmt(k->pmt_id);
     if (!pmt)
         LOG_AND_RETURN(0, "%s: PMT not found for pid %d and filter %d",
@@ -635,10 +739,7 @@ int send_ecm(int filter_id, unsigned char *b, int len, void *opaque) {
     demux = k->demux[i];
     filter = k->filter[i];
 
-    valid_cw = pmt->cw != NULL;
-    master = get_pmt(pmt->master_pmt);
-    if (master)
-        valid_cw = master->cw != NULL;
+    valid_cw = pmt->cw.load() != nullptr;
 
     if ((getTick() - k->last_ecm > 1000) && !valid_cw)
         k->ecm_parity[i] = -1;
@@ -653,8 +754,17 @@ int send_ecm(int filter_id, unsigned char *b, int len, void *opaque) {
     len = ((b[1] & 0xF) << 8) + b[2];
     len += 3;
     k->last_ecm = getTick();
-    if (b[2] - b[4] == 4)
-        k->icam_ecm = b[0x15];
+    // Only ECMs set the iCAM mode: OSCam also filters CAT and SDT on this key,
+    // and a reset between an ECM and its CW would key the CW in the wrong mode.
+    if (b[0] == 0x80 || b[0] == 0x81) {
+        if (len > 0x15 && b[2] - b[4] == 4) {
+            k->icam_ecm = b[0x15];
+            k->is_icam = k->icam_ecm ? 1 : 0;
+        } else {
+            k->icam_ecm = 0;
+            k->is_icam = 0;
+        }
+    }
     LOG("dvbapi: sending ECM key %d for pid %04X (%d), ecm_parity = %d, "
         "previous parity %d, demux = %d, filter = %d, icam_ecm %d, len = %d "
         "[%02X %02X %02X "
@@ -669,12 +779,12 @@ int send_ecm(int filter_id, unsigned char *b, int len, void *opaque) {
         return -1;
 
     copy32(buf, 0, DVBAPI_FILTER_DATA);
-    buf[4] = demux;
-    buf[5] = filter;
-    memcpy(buf + 6, b, len);
+    buf[4] = static_cast<uint8_t>(demux);
+    buf[5] = static_cast<uint8_t>(filter);
+    memcpy(buf + 6, b, static_cast<size_t>(len));
     //	hexdump("ecm: ", buf, len + 6);
     if (sock > 0)
-        TEST_WRITE(write(sock, buf, len + 6), len + 6);
+        TEST_WRITE(write(sock, buf, static_cast<size_t>(len + 6)), len + 6);
     return 0;
 }
 
@@ -697,47 +807,45 @@ void set_algo(SKey *k, int algo, int mode) {
     }
 }
 
-int keys_add(int i, int adapter, int pmt_id) {
+// Caller holds pmt->mutex of pmt_id (dvbapi_add_pmt does) for sid/pid.
+int keys_add(int aid, int pmt_id) {
 
-    SKey *k;
     SPMT *pmt = get_pmt(pmt_id);
-    std::lock_guard<SMutex> lock(keys_mutex);
-
     if (!pmt)
         LOG_AND_RETURN(-1, "%s: PMT %d not found ", __FUNCTION__, pmt_id);
-    if (i == -1) {
-        i = find_new_id((void **)keys, MAX_KEYS);
-        if (i == -1)
-            LOG_AND_RETURN(-1, "%s: no free key id", __FUNCTION__);
-    }
-    if (!keys[i])
-        keys[i] = new SKey();
-
-    k = keys[i];
+    SKey *k = keys.obtain();
+    if (!k)
+        LOG_AND_RETURN(-1, "%s: no free key id", __FUNCTION__);
+    int i = k->id;
+    std::lock_guard<SMutex> lock(k->mutex);
 
     k->parity = -1;
     k->sid = pmt->sid;
     k->pmt_id = pmt_id;
-    k->adapter = adapter;
+    k->adapter = aid;
     k->adapter_index = -1;
     k->demux_index = -1;
-    k->id = i;
     k->blen = 0;
-    k->enabled = 1;
     k->ver = -1;
     k->ecms = 0;
     k->last_dmx_stop = 0;
     k->onid = 0;
     k->tsid = 0;
     k->icam_ecm = 0;
+    k->is_icam = 0;
+    k->capmt_hash = 0;
+    k->capmt_hash_valid = 0;
+    k->created = getTick();
+    k->stall_start = 0;
     memset(k->cw[0], 0, 16);
     memset(k->cw[1], 0, 16);
     memset(k->filter_id, -1, sizeof(k->filter_id));
     memset(k->filter, -1, sizeof(k->filter));
     memset(k->demux, -1, sizeof(k->demux));
+    k->enabled = 1;
     __sync_add_and_fetch(&enabledKeys, 1);
-    LOG("returning new key %d for adapter %d, pmt %d pid %d sid %04X", i,
-        adapter, pmt->id, pmt->pid, k->sid);
+    LOG("returning new key %d for adapter %d, pmt %d pid %d sid %04X", i, aid,
+        pmt->id, pmt->pid, k->sid);
 
     return i;
 }
@@ -747,21 +855,22 @@ int keys_del(int i) {
     unsigned char buf[8] = {0x9F, 0x80, 0x3f, 4, 0x83, 2, 0, 0};
     SKey *k;
     const char *msg = "";
-    std::lock_guard<SMutex> lock(keys_mutex);
 
     k = get_key(i);
     if (!k)
         return 0;
+    std::unique_lock<SMutex> lock(k->mutex);
 
     if (!k->enabled) {
         return 0;
     }
+    k->enabled = 0;
     // current key is not disabled
     int j, ek = 0, ed = 0;
-    for (j = 0; j < MAX_KEYS; j++)
-        if (i != j && keys[j] && keys[j]->enabled) {
+    for (SKey *o : keys)
+        if (i != o->id) {
             ek++;
-            if (k->demux_index == keys[j]->demux_index)
+            if (k->demux_index == o->demux_index)
                 ed++;
         }
     if (!ek) {
@@ -770,14 +879,22 @@ int keys_del(int i) {
         if (sock > 0)
             TEST_WRITE(write(sock, buf, sizeof(buf)), sizeof(buf));
     } else if (!ed) {
-        buf[7] = k->demux_index;
+        buf[7] = static_cast<unsigned char>(k->demux_index);
         msg = "DEMUX";
         if (sock > 0)
             TEST_WRITE(write(sock, buf, sizeof(buf)), sizeof(buf));
     } else { // only local socket mode where multiple channels are connected to
              // the same demux
         msg = "PMT";
-        dvbapi_send_pmt(k, CMD_ID_NOT_SELECTED);
+        // send_pmt walks PMT tables: switch to pmt->k order, which del_pmt
+        // nests the same way; the slot cannot be reused mid-teardown.
+        SPMT *pmt = get_pmt(k->pmt_id);
+        if (pmt) {
+            lock.unlock();
+            std::lock_guard<SMutex> plock(pmt->mutex);
+            lock.lock();
+            dvbapi_send_pmt(k, CMD_ID_NOT_SELECTED, 1);
+        }
     }
 
     pmt_pid = k->pmt_pid;
@@ -789,24 +906,37 @@ int keys_del(int i) {
     k->last_dmx_stop = 0;
     k->demux_index = -1;
     k->adapter_index = -1;
-    k->enabled = 0;
     for (j = 0; j < MAX_KEY_FILTERS; j++)
         if (k->filter_id[j] >= 0)
             del_filter(k->filter_id[j]);
 
-    k->hops = k->caid = k->info_pid = k->prid = k->ecmtime = 0;
+    k->ecmtime = 0;
+    k->prid = 0;
+    k->info_pid = 0;
+    k->caid = 0;
+    k->hops = 0;
     dvbapi_last_close = getTick();
+    // Free last: teardown above must not overlap a reuse.
+    k->allocated = false;
 
     LOG("Stopped key %d, active keys %d, sock %d, pmt pid %d, sid %04X, op %s",
-        i, ek, sock, pmt_pid, sid, msg);
+        i, ek, sock.load(), pmt_pid, sid, msg);
 
     return 0;
 }
 
-int dvbapi_add_pmt(adapter *ad, SPMT *pmt) {
+int dvbapi_add_pmt(adapter *ad, SPMT *pmt, int update) {
     SKey *k = NULL;
     int key, pid = pmt->pid;
-    std::lock_guard<SMutex> lock(keys_mutex);
+    std::lock_guard<SMutex> lock(pmt->mutex);
+
+    LOG("%s: adapter %d, pmt %d, pid %d, update %d", __FUNCTION__, ad->id,
+        pmt->id, pid, update);
+
+    if (!pmt->enabled)
+        LOG_AND_RETURN(TABLES_RESULT_ERROR_NORETRY,
+                       "%s: PMT %d is gone, not adding a key", __FUNCTION__,
+                       pmt->id);
 
     if (ad->type == ADAPTER_CI) {
         LOG_AND_RETURN(TABLES_RESULT_ERROR_NORETRY,
@@ -814,16 +944,42 @@ int dvbapi_add_pmt(adapter *ad, SPMT *pmt) {
                        ad->id);
     }
 
+#ifndef DISABLE_NEWCAMD
+    // One descrambler per PMT; checked under pmt->mutex, as newcamd does.
+    if (newcamd_owns_pmt(pmt->id))
+        LOG_AND_RETURN(TABLES_RESULT_ERROR_NORETRY,
+                       "%s: pmt %d is descrambled by newcamd", __FUNCTION__,
+                       pmt->id);
+#endif
+
     if (sock < 0) {
         LOG_AND_RETURN(TABLES_RESULT_ERROR_RETRY,
                        "%s: dvbapi socket is not open, adapter %d, pmt %d",
                        __FUNCTION__, ad->id, pmt->id);
     }
 
-    key = keys_add(-1, ad->id, pmt->id);
+    // A PMT update re-sends on the live key, keeping the demux index
+    // stable instead of leaking a key per version bump.
+    SKey *old = (SKey *)pmt->opaque;
+    if (old && old->id >= 0 && old->id < MAX_KEYS) {
+        std::lock_guard<SMutex> oldlock(old->mutex);
+        if (old->enabled && keys[static_cast<size_t>(old->id)] == old &&
+            old->pmt_id == pmt->id && old->adapter == ad->id) {
+            old->sid = pmt->sid;
+            old->pmt_pid = pid;
+            old->tsid = ad->transponder_id;
+            old->last_dmx_stop = getTick();
+            dvbapi_send_pmt(old, CMD_ID_OK_DESCRAMBLING, !update);
+            return 0;
+        }
+    }
+
+    key = keys_add(ad->id, pmt->id);
     k = get_key(key);
     if (!k)
-        LOG_AND_RETURN(1, "Could not add key for pmt %d", pmt->id);
+        LOG_AND_RETURN(TABLES_RESULT_ERROR_RETRY,
+                       "Could not add key for pmt %d", pmt->id);
+    std::lock_guard<SMutex> klock(k->mutex);
     pmt->opaque = k;
     k->sid = pmt->sid;
     k->adapter = ad->id;
@@ -831,13 +987,16 @@ int dvbapi_add_pmt(adapter *ad, SPMT *pmt) {
     k->tsid = ad->transponder_id;
     k->onid = 0;
     k->last_dmx_stop = getTick();
-    dvbapi_send_pmt(k, CMD_ID_OK_DESCRAMBLING);
+    dvbapi_send_pmt(k, CMD_ID_OK_DESCRAMBLING, 1);
 
     return 0;
 }
 
-int dvbapi_del_pmt(adapter *ad, SPMT *pmt) {
+int dvbapi_del_pmt(adapter *, SPMT *pmt) {
+    std::lock_guard<SMutex> lock(pmt->mutex);
     SKey *k = (SKey *)pmt->opaque;
+    if (!k)
+        return 0;
     keys_del(k->id);
     pmt->opaque = NULL;
     LOG("%s: deleted key %d, PMT pid %d, sid %d (%X), PMT %d", __FUNCTION__,
@@ -845,21 +1004,85 @@ int dvbapi_del_pmt(adapter *ad, SPMT *pmt) {
     return 0;
 }
 
-int dvbapi_init_dev(adapter *ad) {
+int dvbapi_init_dev(adapter *) {
     set_sockets_rtime(poller_sock, 0);
     return TABLES_RESULT_OK;
 }
 
-SCA_op dvbapi;
+// A PMT that decrypted gets scrambled packets only: restart its dvbapi side,
+// as a zap would. Adapter thread with ad->mutex, order ad -> pmt -> key.
+void dvbapi_descramble_watchdog(adapter *ad) {
+    // unregister_dvbapi() on the socket thread can reset it to -1
+    int ca_idx = dvbapi_ca;
+    if (!dvbapi_is_enabled || ca_idx < 0)
+        return;
 
-void register_dvbapi() {
-    memset(&dvbapi, 0, sizeof(dvbapi));
-    dvbapi.ca_init_dev = dvbapi_init_dev;
-    dvbapi.ca_add_pmt = dvbapi_add_pmt;
-    dvbapi.ca_del_pmt = dvbapi_del_pmt;
-
-    dvbapi_ca = add_ca(&dvbapi);
+    int64_t now = getTick();
+    for (int i = 0; i < ad->active_pmts; i++) {
+        SPMT *pmt = get_pmt(ad->active_pmt[i]);
+        // Its stamps are only safe to read under its own adapter's mutex
+        if (!pmt || pmt->adapter != ad->id)
+            continue;
+        int restarts = 0;
+        {
+            std::lock_guard<SMutex> plock(pmt->mutex);
+            // Never decrypted since its start: nothing to recover
+            if (!pmt->enabled || pmt->state != PMT_RUNNING ||
+                !pmt->last_decrypt_ok)
+                continue;
+            SKey *k = static_cast<SKey *>(pmt->opaque);
+            if (!k)
+                continue;
+            std::lock_guard<SMutex> klock(k->mutex);
+            if (!k->enabled || k->pmt_id != pmt->id)
+                continue;
+            // Decrypted since the last scrambled packet, or none lately
+            if (now - pmt->last_scrambled_pkt > DVBAPI_SCRAMBLED_RECENT_MS ||
+                pmt->last_decrypt_ok >= pmt->last_scrambled_pkt) {
+                k->stall_start = 0;
+                continue;
+            }
+            if (!k->stall_start)
+                k->stall_start = now;
+            auto &w = watchdog[static_cast<size_t>(pmt->id)];
+            if (w.decrypt_ok != pmt->last_decrypt_ok)
+                w = {pmt->last_decrypt_ok, 0};
+            int64_t grace = DVBAPI_KEY_GRACE_MS << std::min(w.restarts, 6);
+            if (now - k->stall_start < DVBAPI_STALL_MS ||
+                now - k->created < grace)
+                continue;
+            restarts = ++w.restarts;
+        }
+        // CA_STOP and a new key; the next pass sends a fresh CAPMT
+        LOG("Descramble watchdog: no CW for PMT %d, restarting it for OSCam, "
+            "restart %d",
+            pmt->id, restarts);
+        close_pmt_for_ca(ca_idx, ad, pmt);
+    }
 }
+
+static int dvbapi_ts(adapter *ad) {
+    // Per adapter: each adapter thread only touches its own entry
+    static std::array<int64_t, MAX_ADAPTERS> last_run{};
+    int64_t now = getTick();
+    if (ad->id < 0 || ad->id >= MAX_ADAPTERS ||
+        now - last_run[static_cast<size_t>(ad->id)] < 100)
+        return 0;
+    last_run[static_cast<size_t>(ad->id)] = now;
+    dvbapi_descramble_watchdog(ad);
+    return 0;
+}
+
+// Set up once: the adapter threads call through it while OSCam reconnects
+SCA_op dvbapi = {.ca_add_pid = NULL,
+                 .ca_del_pid = NULL,
+                 .ca_add_pmt = dvbapi_add_pmt,
+                 .ca_del_pmt = dvbapi_del_pmt,
+                 .ca_init_dev = dvbapi_init_dev,
+                 .ca_close_dev = NULL,
+                 .ca_ts = dvbapi_ts};
+
+void register_dvbapi() { dvbapi_ca = add_ca(&dvbapi); }
 
 void unregister_dvbapi() {
     LOG("unregistering dvbapi as the socket is closed");
@@ -868,41 +1091,141 @@ void unregister_dvbapi() {
 }
 
 char *get_channel_for_key(int key, char *dest, int max_size) {
-    SKey *k = get_key(key);
-    SPMT *pmt = NULL;
+    int pmt_id = -1;
+    char name[50];
+    int sid = 0;
     dest[0] = 0;
     dest[max_size - 1] = 0;
-    if (k)
-        pmt = get_pmt(k->pmt_id);
-    if (pmt)
-        _strncpy(dest, pmt->name, max_size - 1);
+    SKey *k = get_key(key);
+    // Snapshot under each lock in turn, never nested: the http thread
+    // owns no lock order here.
+    if (k) {
+        std::lock_guard<SMutex> klock(k->mutex);
+        if (k->enabled)
+            pmt_id = k->pmt_id;
+    }
+    SPMT *pmt = pmt_id >= 0 ? get_pmt(pmt_id) : NULL;
+    if (!pmt)
+        return dest;
+    {
+        std::lock_guard<SMutex> plock(pmt->mutex);
+        if (!pmt->enabled)
+            return dest;
+        memcpy(name, pmt->name, sizeof(name));
+        sid = pmt->sid;
+    }
+    // Without SDT (pid 17 not requested) the name stays empty, so
+    // fall back to the SID instead of showing a blank channel (#643)
+    if (name[0])
+        _strncpy(dest, name, max_size - 1);
+    else
+        snprintf(dest, static_cast<size_t>(max_size), "SID %d", sid);
 
     return dest;
 }
 
-void free_all_keys(void) {
-    int i;
-    for (i = 0; i < MAX_KEYS; i++) {
-        if (keys[i]) {
-            delete keys[i];
-        }
+// Slot readers for the status API; a null slot reads as zero/empty.
+static SKey *get_key_nw(int i) {
+    if (i < 0 || i >= MAX_KEYS)
+        return NULL;
+    return keys[static_cast<size_t>(i)];
+}
+
+static int get_key_enabled(int i) {
+    SKey *k = get_key_nw(i);
+    return k ? k->enabled.load() : 0;
+}
+
+static int get_key_hops(int i) {
+    SKey *k = get_key_nw(i);
+    return k ? k->hops : 0;
+}
+
+static int get_key_ecmtime(int i) {
+    SKey *k = get_key_nw(i);
+    return k ? k->ecmtime : 0;
+}
+
+static int get_key_pmt(int i) {
+    SKey *k = get_key_nw(i);
+    return k ? k->pmt_pid : 0;
+}
+
+// Live ECM/EMM pids of a key, deduplicated. filter_id is the slot
+// liveness authority; pid[] may hold a stale value after free.
+char *get_key_ecmpids(int i, char *dest, int max_size) {
+    SKey *k = get_key_nw(i);
+    int len = 0;
+    dest[0] = 0;
+    if (!k)
+        return dest;
+    for (int s = 0; s < MAX_KEY_FILTERS; s++) {
+        if (k->filter_id[s] < 0 || k->pid[s] < 0)
+            continue;
+        int dup = 0;
+        for (int t = 0; t < s; t++)
+            if (k->filter_id[t] >= 0 && k->pid[t] == k->pid[s])
+                dup = 1;
+        if (!dup)
+            strlcatf(dest, max_size, len, "%d,", k->pid[s]);
     }
+    if (len > 0)
+        dest[len - 1] = 0;
+    return dest;
+}
+
+static int get_key_adapter(int i) {
+    SKey *k = get_key_nw(i);
+    return k ? k->adapter : 0;
+}
+
+static char *get_key_cardsystem(int i, char *dest, int max_size) {
+    SKey *k = get_key_nw(i);
+    dest[0] = 0;
+    if (k)
+        _strncpy(dest, (char *)k->cardsystem, max_size - 1);
+    return dest;
+}
+
+static char *get_key_reader(int i, char *dest, int max_size) {
+    SKey *k = get_key_nw(i);
+    dest[0] = 0;
+    if (k)
+        _strncpy(dest, (char *)k->reader, max_size - 1);
+    return dest;
+}
+
+static char *get_key_from(int i, char *dest, int max_size) {
+    SKey *k = get_key_nw(i);
+    dest[0] = 0;
+    if (k)
+        _strncpy(dest, (char *)k->from, max_size - 1);
+    return dest;
+}
+
+static char *get_key_protocol(int i, char *dest, int max_size) {
+    SKey *k = get_key_nw(i);
+    dest[0] = 0;
+    if (k)
+        _strncpy(dest, (char *)k->protocol, max_size - 1);
+    return dest;
 }
 
 _symbols dvbapi_sym[] = {
-    {"key_enabled", VAR_AARRAY_INT8, keys, 1, MAX_KEYS,
-     offsetof(SKey, enabled)},
-    {"key_hops", VAR_AARRAY_INT8, keys, 1, MAX_KEYS, offsetof(SKey, hops)},
-    {"key_ecmtime", VAR_AARRAY_INT, keys, 1, MAX_KEYS, offsetof(SKey, ecmtime)},
-    {"key_pmt", VAR_AARRAY_INT, keys, 1, MAX_KEYS, offsetof(SKey, pmt_pid)},
-    {"key_adapter", VAR_AARRAY_INT, keys, 1, MAX_KEYS, offsetof(SKey, adapter)},
-    {"key_cardsystem", VAR_AARRAY_STRING, keys, 1, MAX_KEYS,
-     offsetof(SKey, cardsystem)},
-    {"key_reader", VAR_AARRAY_STRING, keys, 1, MAX_KEYS,
-     offsetof(SKey, reader)},
-    {"key_from", VAR_AARRAY_STRING, keys, 1, MAX_KEYS, offsetof(SKey, from)},
-    {"key_protocol", VAR_AARRAY_STRING, keys, 1, MAX_KEYS,
-     offsetof(SKey, protocol)},
+    {"key_enabled", VAR_FUNCTION_INT, (void *)&get_key_enabled, 0, MAX_KEYS, 0},
+    {"key_hops", VAR_FUNCTION_INT, (void *)&get_key_hops, 0, MAX_KEYS, 0},
+    {"key_ecmtime", VAR_FUNCTION_INT, (void *)&get_key_ecmtime, 0, MAX_KEYS, 0},
+    {"key_pmt", VAR_FUNCTION_INT, (void *)&get_key_pmt, 0, MAX_KEYS, 0},
+    {"key_ecmpids", VAR_FUNCTION_STRING, (void *)&get_key_ecmpids, 0, MAX_KEYS,
+     0},
+    {"key_adapter", VAR_FUNCTION_INT, (void *)&get_key_adapter, 0, MAX_KEYS, 0},
+    {"key_cardsystem", VAR_FUNCTION_STRING, (void *)&get_key_cardsystem, 0,
+     MAX_KEYS, 0},
+    {"key_reader", VAR_FUNCTION_STRING, (void *)&get_key_reader, 0, MAX_KEYS,
+     0},
+    {"key_from", VAR_FUNCTION_STRING, (void *)&get_key_from, 0, MAX_KEYS, 0},
+    {"key_protocol", VAR_FUNCTION_STRING, (void *)&get_key_protocol, 0,
+     MAX_KEYS, 0},
     {"key_channel", VAR_FUNCTION_STRING, (void *)&get_channel_for_key, 0,
      MAX_KEYS, 0},
 

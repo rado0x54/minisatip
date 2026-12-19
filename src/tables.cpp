@@ -57,8 +57,10 @@
 #define DEFAULT_LOG LOG_TABLES
 
 SCA ca[MAX_CA];
-int nca;
+std::atomic<int> nca;
 SMutex ca_mutex;
+extern SMutex ca_mask_mutex;
+std::atomic<uint32_t> ca_teardown_epoch{0};
 
 int add_ca(SCA_op *op) {
     int i, new_ca;
@@ -70,13 +72,18 @@ int add_ca(SCA_op *op) {
                 break;
         }
     if (i == MAX_CA)
-        LOG_AND_RETURN(0, "No free CA slots for %p", ca);
+        LOG_AND_RETURN(0, "No free CA slots for %p", static_cast<void *>(ca));
     new_ca = i;
 
-    ca[new_ca].enabled = 1;
+    // A disconnect leaves op in place, and a reconnect keeps the same op
+    if (ca[new_ca].op.load() != op)
+        ca[new_ca].op.store(op);
     ca[new_ca].id = new_ca;
-    ca[new_ca].op = op;
-    memset(ca[new_ca].ad_info, 0, sizeof(ca[new_ca].ad_info));
+    {
+        std::lock_guard<SMutex> mask_lock(ca_mask_mutex);
+        memset(ca[new_ca].ad_info, 0, sizeof(ca[new_ca].ad_info));
+    }
+    ca[new_ca].enabled = 1;
 
     if (new_ca >= nca)
         nca = new_ca + 1;
@@ -84,42 +91,59 @@ int add_ca(SCA_op *op) {
     init_ca_device(&ca[new_ca]);
     return new_ca;
 }
-extern SPMT *pmts[];
-void del_ca(SCA_op *op) {
-    int i, k, mask = 1;
-    adapter *ad;
-    std::lock_guard<SMutex> lock(ca_mutex);
+// Clear one PMT's tables masks for a CA bit. Takes the PMT lock;
+// nest-safe (recursive) for callers already holding it.
+void tables_clear_pmt_ca_masks(SPMT *pmt, int mask, int clear_disabled) {
+    if (!pmt)
+        return;
+    std::lock_guard<SMutex> lock(pmt->mutex);
+    pmt->ca_mask &= ~mask;
+    pmt->ca_registered_mask &= ~mask;
+    if (clear_disabled)
+        pmt->disabled_ca_mask &= ~mask;
+    // Always bump, even when the cleared bits were already zero: the
+    // table entry was still torn down, so in-flight sets must skip.
+    ca_teardown_epoch++;
+}
 
-    for (i = 0; i < MAX_CA; i++) {
-        if (ca[i].enabled) {
-            if (ca[i].op == op) {
+void del_ca(SCA_op *op) {
+    int i, k;
+    int found[MAX_CA], nfound = 0;
+    adapter *ad;
+    {
+        std::lock_guard<SMutex> lock(ca_mutex);
+        for (i = 0; i < MAX_CA; i++)
+            if (ca[i].enabled && ca[i].op.load() == op) {
                 ca[i].enabled = 0;
-                for (k = 0; k < MAX_ADAPTERS;
-                     k++) // delete ca_mask for all adapters
-                {
-                    if ((ad = get_adapter_nw(k)))
-                        ad->ca_mask &= ~mask;
-                }
-                for (k = 0; k < MAX_PMT; k++) // delete ca_mask for all the PMTs
-                    if (pmts[k] && pmts[k]->enabled &&
-                        (pmts[k]->ca_mask & mask))
-                        pmts[k]->ca_mask &= ~mask;
+                found[nfound++] = i;
             }
-        }
-        mask = mask << 1;
+        i = MAX_CA;
+        while (--i >= 0 && !ca[i].enabled)
+            ;
+        nca = i + 1;
     }
-    i = MAX_CA;
-    while (--i >= 0 && !ca[i].enabled)
-        ;
-    nca = i + 1;
+    // Mask teardown runs outside ca_mutex: shorter hold, and no
+    // nesting order to audit against the socket-thread teardown.
+    for (int f = 0; f < nfound; f++) {
+        int mask = 1 << found[f];
+        for (k = 0; k < MAX_ADAPTERS; k++) // delete ca_mask for all adapters
+            if ((ad = get_adapter_nw(k))) {
+                std::lock_guard<SMutex> lock(ca_mask_mutex);
+                ad->ca_mask &= ~mask;
+            }
+        // Per-PMT lock inside tables_clear; no outer lock needed.
+        for (SPMT *pmt : pmts) // delete ca_mask for all the PMTs
+            tables_clear_pmt_ca_masks(pmt, mask, 0);
+    }
 }
 
 void tables_ca_ts(adapter *ad) {
     int i, mask = 1;
 
     for (i = 0; i < nca; i++) {
-        if (ca[i].enabled && (ad->ca_mask & mask) && ca[i].op->ca_ts) {
-            ca[i].op->ca_ts(ad);
+        SCA_op *op = ca[i].op.load();
+        if (ca[i].enabled && (ad->ca_mask & mask) && op->ca_ts) {
+            op->ca_ts(ad);
         }
         mask = mask << 1;
     }
@@ -132,6 +156,9 @@ void add_caid_mask(int ica, int aid, int caid, int mask) {
         LOG("%s: No adapter %d found ", __FUNCTION__, aid);
         return;
     }
+    // Written here on the socket thread, read by the send path:
+    // serialize both sides (leaf sections, no lock order risk).
+    std::lock_guard<SMutex> lock(ca_mask_mutex);
     if (ca[ica].enabled && ca[ica].ad_info[aid].caids < MAX_CAID) {
         for (i = 0; i < ca[ica].ad_info[aid].caids; i++)
             if (ca[ica].ad_info[aid].caid[i] == caid &&
@@ -148,15 +175,17 @@ void add_caid_mask(int ica, int aid, int caid, int mask) {
 }
 
 int tables_init_ca_for_device(int i, adapter *ad) {
-    uint64_t mask = (1ULL << i);
+    int mask = (1 << i);
     int rv = 0;
     if (i < 0 || i >= nca)
         return 0;
 
     if (!(ad->ca_mask & mask)) {
-        if (ca[i].enabled && ca[i].op->ca_init_dev) {
-            if (ca[i].op->ca_init_dev(ad) == TABLES_RESULT_OK) {
+        SCA_op *op = ca[i].op.load();
+        if (ca[i].enabled && op->ca_init_dev) {
+            if (op->ca_init_dev(ad) == TABLES_RESULT_OK) {
                 LOGM("CA %d will handle adapter %d", i, ad->id);
+                std::lock_guard<SMutex> lock(ca_mask_mutex);
                 ad->ca_mask = ad->ca_mask | mask;
                 rv = 1;
             } else
@@ -180,6 +209,7 @@ int match_caid(SPMT *pmt, int caid, int mask) {
 // return 1 if CA can handle this specific CAID on the specified adapter
 int match_ca_caid(int ica, int aid, int caid) {
     int i;
+    std::lock_guard<SMutex> lock(ca_mask_mutex);
     // no CAID added - it means it can handle all CAIDs
     if (ca[ica].ad_info[aid].caids == 0)
         return 1;
@@ -192,22 +222,38 @@ int match_ca_caid(int ica, int aid, int caid) {
 }
 
 void close_pmt_for_ca(int i, adapter *ad, SPMT *pmt) {
-    uint64_t mask = 1ULL << i;
+    if (i < 0 || i >= nca)
+        return;
+    int mask = 1 << i;
     if (!ad)
         ad = get_adapter(pmt->adapter);
     if (!ad)
         return;
-    if (ca[i].enabled && (ad->ca_mask & mask) && (pmt->ca_mask & mask)) {
+    // del_ca() clears the masks from the socket thread: pre-check on a
+    // snapshot, the locked re-check below stays authoritative.
+    int registered;
+    {
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        registered = pmt->ca_registered_mask;
+    }
+    SCA_op *op = ca[i].op.load();
+    // Check ca_registered_mask, not ca_mask: pmt_add_caid() clears ca_mask
+    // to force a re-send, and a PMT stopped right after was never released.
+    if (ca[i].enabled && (ad->ca_mask & mask) && (registered & mask)) {
         LOGM("Closing pmt %d for ca %d and adapter %d", pmt->id, i, ad->id);
-        if (ad && ca[i].op->ca_del_pmt)
-            ca[i].op->ca_del_pmt(ad, pmt);
-        pmt->ca_mask &= ~mask;
+        // Same split as the send path: op outside, mask RMW locked.
+        if (ad && op->ca_del_pmt)
+            op->ca_del_pmt(ad, pmt);
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        if (!(pmt->ca_registered_mask & mask))
+            return;
+        tables_clear_pmt_ca_masks(pmt, mask, 0);
     }
 }
 
 int close_pmt_for_cas(adapter *ad, SPMT *pmt) {
     int i;
-    if (!pmt || !pmt->ca_mask)
+    if (!pmt || !pmt->ca_registered_mask)
         return 0;
 
     if (!ad)
@@ -221,36 +267,74 @@ int close_pmt_for_cas(adapter *ad, SPMT *pmt) {
 }
 
 int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
-    uint64_t mask;
+    int mask;
     int rv = 0, result = 0;
-    mask = 1ULL << i;
+    mask = 1 << i;
 
-    if (ca[i].enabled && (ad->ca_mask & mask) && ca[i].op->ca_add_pmt &&
-        !(pmt->disabled_ca_mask & mask) && !(pmt->ca_mask & mask)) {
-        int j, send = 0;
-        for (j = 0; j < ca[i].ad_info[ad->id].caids; j++)
-            if (match_caid(pmt, ca[i].ad_info[ad->id].caid[j],
-                           ca[i].ad_info[ad->id].mask[j])) {
-                LOG("CAID %04X and mask %04X matched PMT %d",
-                    ca[i].ad_info[ad->id].caid[j],
-                    ca[i].ad_info[ad->id].mask[j], pmt->id);
-                send = 1;
-                break;
-            }
+    // del_ca() clears the masks from the socket thread: pre-check on a
+    // snapshot, the locked re-check below stays authoritative.
+    int disabled, sent, registered;
+    {
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        disabled = pmt->disabled_ca_mask;
+        sent = pmt->ca_mask;
+        registered = pmt->ca_registered_mask;
+    }
+    SCA_op *op = ca[i].op.load();
+    if (ca[i].enabled && (ad->ca_mask & mask) && op->ca_add_pmt &&
+        !(disabled & mask) && !(sent & mask)) {
+        int j, send = 0, no_caids;
+        {
+            std::lock_guard<SMutex> lock(ca_mask_mutex);
+            for (j = 0; j < ca[i].ad_info[ad->id].caids; j++)
+                if (match_caid(pmt, ca[i].ad_info[ad->id].caid[j],
+                               ca[i].ad_info[ad->id].mask[j])) {
+                    LOG("CAID %04X and mask %04X matched PMT %d",
+                        ca[i].ad_info[ad->id].caid[j],
+                        ca[i].ad_info[ad->id].mask[j], pmt->id);
+                    send = 1;
+                    break;
+                }
+            no_caids = (ca[i].ad_info[ad->id].caids == 0);
+        }
         result = TABLES_RESULT_ERROR_NORETRY;
-        if (send || ca[i].ad_info[ad->id].caids == 0) {
-            result = ca[i].op->ca_add_pmt(ad, pmt);
+        // Send outside the PMT lock: CA ops do socket I/O.
+        uint32_t epoch;
+        {
+            std::lock_guard<SMutex> lock(pmt->mutex);
+            epoch = ca_teardown_epoch;
+        }
+        // A set registered bit means a previous add succeeded and was
+        // never closed: this send is a PMT update, not a new add.
+        int update = (registered & mask) != 0;
+        if (send || no_caids) {
+            LOGM("PMT %d -> CA %d: %s", pmt->id, i, update ? "update" : "add");
+            result = op->ca_add_pmt(ad, pmt, update);
         }
 
+        std::lock_guard<SMutex> lock(pmt->mutex);
+        if ((pmt->disabled_ca_mask & mask) || (pmt->ca_mask & mask))
+            return rv;
+        // Skip a set made stale by a teardown that cleared masks
+        // mid-send; the PMT is simply re-sent on the next pass.
+        if (epoch != ca_teardown_epoch)
+            return rv;
         if (result == TABLES_RESULT_OK) {
             pmt->ca_mask |= mask;
-        } else if (result == TABLES_RESULT_ERROR_NORETRY)
+            pmt->ca_registered_mask |= mask;
+        } else if (result == TABLES_RESULT_ERROR_NORETRY) {
             pmt->disabled_ca_mask |= mask;
+            // Re-send rejected after an update (CA no longer matches):
+            // release the stale registration instead of leaking it.
+            if (pmt->ca_registered_mask & mask)
+                close_pmt_for_ca(i, ad, pmt);
+        }
         disable_cw(pmt->id);
         rv += (1 - result);
-        LOGM("In processing PMT %d, ca %d, CA matched %d, ca_pmt_add "
-             "returned %d, new ca_mask %d new disabled_ca_mask %d",
-             pmt->id, i, send, result, pmt->ca_mask, pmt->disabled_ca_mask);
+        LOGM("In processing PMT %d, ca %d, CA matched %d, update %d, "
+             "ca_pmt_add returned %d, new ca_mask %d new disabled_ca_mask %d",
+             pmt->id, i, send, update, result, pmt->ca_mask,
+             pmt->disabled_ca_mask);
     }
     return rv;
 }
@@ -258,10 +342,15 @@ int send_pmt_to_ca(int i, adapter *ad, SPMT *pmt) {
 int send_pmt_to_cas(adapter *ad, SPMT *pmt) {
     int i, rv = 1;
     if (pmt->caids > 0) {
+        int sent, disabled;
+        {
+            std::lock_guard<SMutex> lock(pmt->mutex);
+            sent = pmt->ca_mask;
+            disabled = pmt->disabled_ca_mask;
+        }
         LOG("Sending PMT %d to all CAs: ad_ca_mask %X, "
             "pmt_ca_mask %X, disabled_ca_mask %X",
-            pmt->id, ad ? ad->ca_mask : -2, pmt->ca_mask,
-            pmt->disabled_ca_mask);
+            pmt->id, ad ? ad->ca_mask.load() : -2, sent, disabled);
         for (i = 0; i < nca; i++)
             if (ca[i].enabled)
                 rv += send_pmt_to_ca(i, ad, pmt);
@@ -271,20 +360,22 @@ int send_pmt_to_cas(adapter *ad, SPMT *pmt) {
 }
 
 void tables_add_pid(adapter *ad, SPMT *pmt, int pid) {
-    uint64_t mask;
+    int mask;
     for (int i = 0; i < nca; i++) {
-        mask = 1ULL << i;
-        if (ca[i].enabled && (pmt->ca_mask & mask) && ca[i].op->ca_add_pid)
-            ca[i].op->ca_add_pid(ad, pmt, pid);
+        mask = 1 << i;
+        SCA_op *op = ca[i].op.load();
+        if (ca[i].enabled && (pmt->ca_mask & mask) && op->ca_add_pid)
+            op->ca_add_pid(ad, pmt, pid);
     }
 }
 
 void tables_del_pid(adapter *ad, SPMT *pmt, int pid) {
-    uint64_t mask;
+    int mask;
     for (int i = 0; i < nca; i++) {
-        mask = 1ULL << i;
-        if (ca[i].enabled && (pmt->ca_mask & mask) && ca[i].op->ca_del_pid)
-            ca[i].op->ca_del_pid(ad, pmt, pid);
+        mask = 1 << i;
+        SCA_op *op = ca[i].op.load();
+        if (ca[i].enabled && (pmt->ca_mask & mask) && op->ca_del_pid)
+            op->ca_del_pid(ad, pmt, pid);
     }
 }
 
@@ -300,7 +391,7 @@ int tables_init_device(adapter *ad) {
 void init_ca_device(SCA *c) {
     int i;
     adapter *ad;
-    if (!c->op->ca_add_pmt)
+    if (!c->op.load()->ca_add_pmt)
         return;
 
     for (i = 0; i < MAX_ADAPTERS; i++)
@@ -310,20 +401,30 @@ void init_ca_device(SCA *c) {
 }
 
 int tables_close_device(adapter *ad) {
-    uint64_t mask = 1;
+    int mask = 1;
     int rv = 0;
 
     for (int i = 0; i < nca; i++) {
-        if (ca[i].enabled && (ad->ca_mask & mask) && ca[i].op->ca_close_dev) {
-            ca[i].op->ca_close_dev(ad);
+        SCA_op *op = ca[i].op.load();
+        if (ca[i].enabled && (ad->ca_mask & mask) && op->ca_close_dev) {
+            op->ca_close_dev(ad);
         }
+        mask <<= 1;
     }
 
-    ad->ca_mask = 0;
+    {
+        std::lock_guard<SMutex> lock(ca_mask_mutex);
+        ad->ca_mask = 0;
+    }
     return rv;
 }
 
 int tables_init() {
+#ifndef DISABLE_DDCI
+    // DDCI maps before DVBCA builds CAPMTs, so loopback CAPMTs use mapped pids.
+    if (opts.enigma && opts.enigma_ddci)
+        ddci_init();
+#endif
 #ifndef DISABLE_DVBCA
     dvbca_init();
 #endif
@@ -333,14 +434,5 @@ int tables_init() {
 #ifndef DISABLE_NEWCAMD
     init_newcamd();
 #endif
-    return 0;
-}
-
-int tables_destroy() {
-    int i;
-    for (i = 0; i < nca; i++) {
-        if (ca[i].enabled && ca[i].op->ca_close_ca)
-            ca[i].op->ca_close_ca();
-    }
     return 0;
 }

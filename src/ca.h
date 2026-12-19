@@ -1,6 +1,19 @@
 #ifndef CA_H
 #define CA_H
+#include <string>
+
+#define MAX_MMI_ITEMS 32
+#define MAX_MMI_MESSAGES 16
+#define MAX_MMI_TEXT_LEN 255
+
+#ifdef DISABLE_DVBCA
+static inline std::string get_json_mmi() {
+    return "{\n\"last_changed\":0,\n\"last_seq\":0,\n\"messages\":[]\n}\n";
+}
+static inline void ca_clear_mmi_messages() {}
+#else
 #include "adapter.h"
+#include "ddci.h"
 #include "pmt.h"
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
@@ -58,6 +71,7 @@
 #define TAG_CA_INFO 0x9F8031
 #define TAG_CA_PMT 0x9f8032
 #define CA_PMT_CMD_ID_OK_DESCRAMBLING 0x01
+#define CA_PMT_CMD_ID_NOT_SELECTED 0x04
 
 // Date Time
 #define TAG_DATE_TIME_ENQUIRY 0x9f8440
@@ -67,6 +81,8 @@
 #define TAG_CLOSE_MMI 0x9f8800
 #define TAG_DISPLAY_CONTROL 0x9f8801
 #define TAG_DISPLAY_REPLY 0x9f8802
+#define TAG_TEXT_LAST 0x9f8803
+#define TAG_TEXT_MORE 0x9f8804
 #define TAG_ENQUIRY 0x9f8807
 #define TAG_ANSWER 0x9f8808
 #define TAG_MENU_LAST 0x9f8809
@@ -117,13 +133,24 @@
 #define CA_STATE_ACTIVE 1
 #define CA_STATE_INITIALIZED 2
 
+// Programs one CAPMT can carry: the first one plus packed partners
+#define MAX_PMT_PER_CAPMT 3
+// Largest stream loop of one program kept for a lazy leave
+#define CAPMT_KEPT_ES_MAX 1024
+
 // Contains informations needed to send a CAPMT
-// If multiple_pmt is 0, other_id will be PMT_INVALID
+// Place 0 is pmt_id, places 1.. are other_id; unused ones are PMT_INVALID
 typedef struct ca_pmt {
     int pmt_id;
-    int other_id;
+    int other_id[MAX_PMT_PER_CAPMT - 1];
     int version;
     int sid;
+    uint32_t capmt_hash;  // content hash of the last CAPMT sent, minus version
+    int capmt_hash_valid; // set once a send is known delivered
+    // Stream loop last sent per place; resent for a left program
+    // so its leave does not change what the CAM sees.
+    uint8_t sent_es[MAX_PMT_PER_CAPMT][CAPMT_KEPT_ES_MAX];
+    int sent_es_len[MAX_PMT_PER_CAPMT]; // <= 0: nothing kept
 } SCAPMT;
 
 extern char *listmgmt_str[];
@@ -180,13 +207,24 @@ struct cc_ctrl_data {
     EVP_PKEY *rsa_device_key;
 };
 
+// CI stack owner: live tuner, hardware DDCI, enigma tuner, loopback.
+enum class ca_mode : uint8_t { DVB = 0, DDCI, ENIGMA, ENIGMA_DDCI };
+
+// Enigma boxes expose at most two CI slots; enigma scans these.
+constexpr int MAX_ENIGMA_CI_SLOTS = 2;
+
 struct ca_device {
+    // enabled/fd/sock/state are plain cross-thread ints: writers
+    // take the per-device lock, readers tolerate one stale pass.
     int enabled;
     SCAPMT capmt[MAX_CA_PMT];
     int max_ca_pmt, multiple_pmt;
     int fd, sock;
     int id;
+    int ci_slot;  // /dev/ciN and tsmux slot, may differ from id
+    ca_mode mode; // zero-init DVB; set once at init publish
     int state;
+    int fresh_ca_session; // set at CA session create; ca_info consumes it
     uint16_t caid[MAX_CAID];
     uint32_t caids;
     int has_forced_caids;
@@ -196,7 +234,7 @@ struct ca_device {
 
     int uri_mask;
     char force_ci;
-    char linked_adapter;
+    int linked_adapter;
 
     /*
      * CAM module info
@@ -211,26 +249,85 @@ struct ca_device {
     /*
      * CAM date time handling
      */
-    uint64_t datetime_response_interval;
+    int64_t datetime_response_interval;
     int64_t datetime_next_send;
+
+    // Reconnect pacing, written only by the CA poller thread.
+    // poll_fails is socket-thread state, reset on any inbound traffic.
+    int64_t reconnect_next_try;
+    int poll_fails;
+
+    // Command watchdog, socket-thread state like poll_fails.
+    // One slot: a newer tracked send supersedes the older one.
+    int pending_tag;
+    int pending_session;
+    int64_t pending_since; // -1 disarms; else last send, or open
 };
 
 extern ca_device_t *ca_devices[];
 
+bool set_ci_input_str(int ci, const char *val);
 ca_device_t *alloc_ca_device();
 int ca_init(ca_device_t *d);
 void dvbca_init();
-int create_capmt(SCAPMT *ca, int listmgmt, uint8_t *capmt, int capmt_len,
-                 int cmd_id, int added_only);
+int create_capmt(SCAPMT *ca, uint8_t listmgmt, uint8_t *capmt, int capmt_len,
+                 uint8_t cmd_id, int added_only, int kept = 1,
+                 int (*spans)[2] = nullptr);
+void capmt_forget_sent(SCAPMT *c);
+uint32_t capmt_content_hash(uint8_t *capmt, int len);
 int is_ca_initializing(int i);
 void set_ca_adapter_pin(char *o);
 void set_ca_adapter_force_ci(char *o);
-char *get_ca_pin(int i);
 void set_ca_channels(char *o);
 int get_ca_multiple_pmt(int i);
+int capmt_has_pmt(const SCAPMT *c, int pmt_id);
+int capmt_pmt_count(const SCAPMT *c);
 int get_max_pmt_for_ca(int i);
-void get_authdata_filename(char *dest, size_t len, unsigned int slot,
-                           char *ci_name);
+void get_authdata_filename(char *dest, size_t len, int slot,
+                           const char *ci_name);
 char *get_ca_caids_string(int i, char *dest, int max_len);
 
+// CAM reset policy: reset attempts and ready polls per attempt.
+#define CA_RESET_ATTEMPTS 3
+#define CA_READY_POLLS 800
+
+// Reconnect policy: retry a dead CAM at most every 5 seconds.
+#define CA_RECONNECT_INTERVAL_MS 5000
+// Failed keepalive polls in a row before the link is declared dead.
+#define CA_MAX_POLL_FAILS 3
+// Command watchdog: reset the CAM when a command is unanswered for 15s.
+#define CA_CMD_TIMEOUT_MS 15000
+
+typedef int (*ca_reset_fn)(int fd);
+typedef int (*ca_slot_info_fn)(int fd, struct ca_slot_info *info);
+typedef void (*ca_sleep_fn)(int ms);
+
+// Reset the CAM and wait until it reports ready, retrying the
+// reset when a module is present but not ready yet.
+int ca_reset_and_wait_ready(int fd, struct ca_slot_info *info, int id,
+                            int attempts, int polls, ca_reset_fn do_reset,
+                            ca_slot_info_fn get_info, ca_sleep_fn sleep_fn);
+
+// True when the device is down and its retry interval has elapsed.
+int ca_reconnect_due(ca_device_t *d, int64_t now);
+// True when slot info reports a module present or ready.
+int ca_slot_has_module(const struct ca_slot_info *info);
+// Record a failed init: drop the handle, stay enabled, return RETRY.
+int ca_init_failed(ca_device_t *d);
+// Release PMT registrations held on a dead CAM for re-send after reconnect.
+void ca_release_pmts(ca_device_t *d);
+// Drop all volatile CAM state after a disconnect. Idempotent.
+void ca_teardown(ca_device_t *d);
+// Reconnect poller, runs every second on the CA poller thread.
+int ca_reconnect(void *arg);
+// Command watchdog: reset the CAM when a command goes unanswered.
+void ca_cmd_watchdog(ca_device_t *d, int64_t now);
+
+struct struct_sockets;
+int ca_close(struct struct_sockets *s);
+// Serialize recent MMI messages; last_seq also advances when a slot is cleared.
+std::string get_json_mmi();
+void ca_clear_mmi_messages();
+
+#endif // DISABLE_DVBCA
 #endif

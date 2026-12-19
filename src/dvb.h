@@ -1,5 +1,10 @@
 #ifndef DVB_H
 #define DVB_H
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
 #ifdef __APPLE__
 #include <sys/types.h>
 #else
@@ -108,6 +113,9 @@ typedef enum fe_guard_interval {
     GUARD_INTERVAL_1_128,
     GUARD_INTERVAL_19_128,
     GUARD_INTERVAL_19_256,
+    GUARD_INTERVAL_PN420,
+    GUARD_INTERVAL_PN595,
+    GUARD_INTERVAL_PN945,
 } fe_guard_interval_t;
 typedef enum fe_spectral_inversion {
     INVERSION_OFF,
@@ -289,7 +297,7 @@ typedef struct diseqc {
     int pin;            // unicable pin code
     int only13v;        // unicable - use 13V voltage only
     int fast;           // don't send diseqc without position change
-    int addr;           // diseqc address (second byte in the sequence)
+    uint8_t addr;       // diseqc address (second byte in the sequence)
     int committed_no;   // committed switch number
     int uncommitted_no; // uncommitted switch number
     /* timing */
@@ -304,37 +312,40 @@ typedef struct diseqc {
 } diseqc;
 
 typedef struct struct_transponder {
-    int sys;
-    int freq;
-    int inversion;
-    fe_modulation_t mtype;
-    int fe;
+    std::optional<fe_delivery_system_t> sys = std::nullopt;
+    std::optional<int> freq = std::nullopt;
+    std::optional<fe_spectral_inversion_t> inversion = std::nullopt;
+    std::optional<fe_modulation_t> mtype = std::nullopt;
+    std::optional<int> fe = std::nullopt;
 
     // DVB-T
-    int hprate;
-    fe_transmit_mode_t tmode;
-    fe_guard_interval_t gi;
-    int bw;
-    int sm;
-    int t2id;
+    std::optional<fe_code_rate_t> hprate = std::nullopt;
+    std::optional<fe_transmit_mode_t> tmode = std::nullopt;
+    std::optional<fe_guard_interval_t> gi = std::nullopt;
+    std::optional<int> bw = std::nullopt;
+    std::optional<int> sm = std::nullopt;
+    std::optional<int> t2id = std::nullopt;
 
     // DVB-S2
-    int ro;
-    int plts;
-    fe_code_rate_t fec;
-    int sr;
-    int pol;
-    int diseqc;
+    std::optional<fe_rolloff_t> ro = std::nullopt;
+    std::optional<fe_pilot_t> plts = std::nullopt;
+    std::optional<fe_code_rate_t> fec = std::nullopt;
+    std::optional<int> sr = std::nullopt;
+    std::optional<int> pol = std::nullopt;
+    std::optional<int> diseqc = std::nullopt;
 
-    struct diseqc diseqc_param;
+    struct diseqc diseqc_param = {};
 
-    int c2tft;    // DVB-C2
-    int ds;       // DVB-C2 (data slice)
-    int plp_isi;  // DVB-T2/DVB-S2
-    int pls_mode; // DVB-S2
-    int pls_code; // DVB-S2
+    std::optional<int> c2tft = std::nullopt;              // DVB-C2
+    std::optional<int> ds = std::nullopt;                 // DVB-C2 (data slice)
+    std::optional<int> plp_isi = std::nullopt;            // DVB-T2/DVB-S2
+    std::optional<fe_pls_mode_t> pls_mode = std::nullopt; // DVB-S2
+    std::optional<int> pls_code = std::nullopt;           // DVB-S2
 
-    char *apids, *pids, *dpids, *x_pmt;
+    std::unordered_set<int> pids = {};
+    std::optional<int> x_pmt = std::nullopt;
+
+    void clear() { *this = struct_transponder{}; }
 } transponder;
 
 #ifndef DISABLE_LINUXDVB
@@ -346,29 +357,27 @@ typedef struct struct_transponder {
 int tune_it_s2(int fd_frontend, transponder *tp);
 
 fe_delivery_system_t dvb_delsys(int aid, int fd, fe_delivery_system_t *sys);
+typedef struct struct_adapter adapter;
+int dvb_demux_set_pid(adapter *a, int i_pid);
+int dvb_demux_del_filters(adapter *ad, int fd, int pid);
+void dvb_set_demux_source(adapter *ad);
 #endif
-int detect_dvb_parameters(char *s, transponder *tp);
-void init_dvb_parameters(transponder *tp);
+int detect_dvb_parameters(std::string_view s, transponder *tp);
 void copy_dvb_parameters(transponder *s, transponder *d);
 
 float get_db_snr_map(transponder *tp);
 uint32_t pls_scrambling_index(transponder *tp);
 
-const char *get_pilot(int i);
-const char *get_rolloff(int i);
-const char *get_delsys(int i);
-const char *get_fec(int i);
-const char *get_modulation(int i);
-const char *get_tmode(int i);
-const char *get_gi(int i);
-const char *get_pol(int i);
-const char *get_inversion(int i);
-const char *get_pls_mode(int i);
-
-extern const char *fe_delsys[];
-extern const char *fe_fec[];
-extern const char *fe_tmode[];
-extern const char *fe_modulation[];
-extern const char *fe_gi[];
+#include "utils.h"
+extern const EnumMap<fe_delivery_system_t> fe_delsys_map;
+extern const EnumMap<int> fe_pol_map;
+extern const EnumMap<fe_rolloff_t> fe_rolloff_map;
+extern const EnumMap<fe_modulation_t> fe_modulation_map;
+extern const EnumMap<fe_code_rate_t> fe_fec_map;
+extern const EnumMap<fe_pilot_t> fe_pilot_map;
+extern const EnumMap<fe_guard_interval_t> fe_gi_map;
+extern const EnumMap<fe_transmit_mode_t> fe_tmode_map;
+extern const EnumMap<fe_pls_mode_t> fe_pls_mode_map;
+extern const EnumMap<fe_spectral_inversion_t> fe_inversion_map;
 
 #endif /*  */
