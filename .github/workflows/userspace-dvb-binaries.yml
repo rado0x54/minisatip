@@ -58,11 +58,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          # Use the same OpenSSL static build on both Linux architectures.
+          - runner: ubuntu-24.04
             arch: x86_64-linux
           - runner: ubuntu-24.04-arm
             arch: aarch64-linux
-          - runner: macos-14
+          - runner: macos-15
             arch: arm64-darwin
     runs-on: ${{ matrix.runner }}
     steps:
@@ -116,6 +117,8 @@ jobs:
           make install
 
       - name: Build libdvbcsa (with ICAM) from source
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '14.0' || '' }}
         run: |
           set -eux
           # oe-mirrors/libdvbcsa (the fork upstream minisatip points to)
@@ -175,7 +178,7 @@ jobs:
             -DUSERSPACE_DVB=ON \
             -DDVB_LIBUSB_SOURCE_DIR="$PWD/dvb-libusb" \
             -DDVBCSA=ON \
-            -DHDHOMERUN=ON \
+            -DHDHOMERUN=ON -DNEWCAMD=ON \
             -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/libdvbcsa-install" \
             -DCMAKE_C_FLAGS="-I$GITHUB_WORKSPACE/libdvbcsa-install/include" \
             -DCMAKE_CXX_FLAGS="-I$GITHUB_WORKSPACE/libdvbcsa-install/include" \
@@ -198,11 +201,12 @@ jobs:
           cmake -B build \
             -DUSERSPACE_DVB=ON \
             -DDVB_LIBUSB_SOURCE_DIR="$PWD/dvb-libusb" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DLINUXDVB=OFF -DNETCVCLIENT=OFF \
             -DDVBCSA=ON -DSRT=ON \
-            -DHDHOMERUN=ON \
+            -DHDHOMERUN=ON -DNEWCAMD=ON \
             -DSRT_INCLUDE_DIR="$(brew --prefix srt)/include" \
-            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/libdvbcsa-install;$(brew --prefix srt)" \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/libdvbcsa-install;$(brew --prefix srt);$(brew --prefix openssl@3)" \
             -DCMAKE_C_FLAGS="-I$GITHUB_WORKSPACE/libdvbcsa-install/include" \
             -DCMAKE_CXX_FLAGS="-I$GITHUB_WORKSPACE/libdvbcsa-install/include" \
             -DCMAKE_EXE_LINKER_FLAGS="-L$GITHUB_WORKSPACE/libdvbcsa-install/lib -L$(brew --prefix)/lib -L$(brew --prefix openssl@3)/lib -lssl -lcrypto"
