@@ -7,7 +7,8 @@
  *   find_userspace_dvb_adapter → dvb_em28xx_discover_all() +
  *                                dvb_dib0700_discover_all() +
  *                                dvb_dvbsky_discover_all() +
- *                                dvb_cx231xx_discover_all()
+ *                                dvb_cx231xx_discover_all() +
+ *                                dvb_it930x_discover_all()
  *                              → for each handle, allocate an adapter
  *                                slot and set callbacks (all common,
  *                                dispatch through handle->ops).
@@ -43,6 +44,7 @@
 #include "dvb_dib0700/dvb_dib0700.h"
 #include "dvb_dvbsky/dvb_dvbsky.h"
 #include "dvb_cx231xx/dvb_cx231xx.h"
+#include "dvb_it930x/dvb_it930x.h"
 #include "dvb_hotplug/dvb_hotplug.h"
 #include <linuxdvbkpi/firmware_root.h>
 
@@ -172,6 +174,8 @@ const char *resolve_firmware_dir(void) {
         "dvb-demod-si2168-b40-01.fw",     /* em28xx WinTV-dualHD DVB */
         "dvb-usb-dib0700-1.20.fw",        /* dib0700 bridges */
         "dvb-demod-mn88472-02.fw",        /* xbox tuner demod */
+        "dvb-usb-it930x-1.12.0.0.fw",     /* it930x bridge, preferred */
+        "dvb-usb-it9303-01.fw",           /* it930x bridge, fallback */
         nullptr,
     };
     for (size_t i = 0; fallbacks[i]; i++) {
@@ -641,6 +645,8 @@ int scan_bridge_vidpid(dvb_hotplug_bridge_t bridge,
             n = dvb_dvbsky_scan_present (entries, MAX_ADAPTERS); break;
         case DVB_HOTPLUG_BRIDGE_CX231XX:
             n = dvb_cx231xx_scan_present(entries, MAX_ADAPTERS); break;
+        case DVB_HOTPLUG_BRIDGE_IT930X:
+            n = dvb_it930x_scan_present (entries, MAX_ADAPTERS); break;
         default: return -1;
     }
     for (int i = 0; i < n; i++) {
@@ -776,6 +782,9 @@ void *hotplug_worker(void *p) {
         case DVB_HOTPLUG_BRIDGE_CX231XX:
             n = dvb_cx231xx_open_by_addr(ev.bus, ev.devaddr,
                                          handles, MAX_ADAPTERS); break;
+        case DVB_HOTPLUG_BRIDGE_IT930X:
+            n = dvb_it930x_open_by_addr (ev.bus, ev.devaddr,
+                                         handles, MAX_ADAPTERS); break;
         default: break;
     }
     if (n <= 0) {
@@ -879,11 +888,13 @@ int hotplug_event_action(sockets *ss) {
 }
 
 dvb_hotplug_bridge_t bridge_of_discover(int handle_idx, int em_n, int dib_n,
-                                        int sky_n) {
+                                        int sky_n, int cx_n) {
     if (handle_idx < em_n)                return DVB_HOTPLUG_BRIDGE_EM28XX;
     if (handle_idx < em_n + dib_n)        return DVB_HOTPLUG_BRIDGE_DIB0700;
     if (handle_idx < em_n + dib_n + sky_n) return DVB_HOTPLUG_BRIDGE_DVBSKY;
-    return DVB_HOTPLUG_BRIDGE_CX231XX;
+    if (handle_idx < em_n + dib_n + sky_n + cx_n)
+        return DVB_HOTPLUG_BRIDGE_CX231XX;
+    return DVB_HOTPLUG_BRIDGE_IT930X;
 }
 
 }  // namespace
@@ -917,10 +928,13 @@ void find_userspace_dvb_adapter() {
                                          MAX_ADAPTERS - em_n - dib_n);
     int cx_n  = dvb_cx231xx_discover_all(&handles[em_n + dib_n + sky_n],
                                          MAX_ADAPTERS - em_n - dib_n - sky_n);
-    int total = em_n + dib_n + sky_n + cx_n;
+    int ite_n = dvb_it930x_discover_all (&handles[em_n + dib_n + sky_n + cx_n],
+                                         MAX_ADAPTERS - em_n - dib_n - sky_n - cx_n);
+    int total = em_n + dib_n + sky_n + cx_n + ite_n;
 
     for (int k = 0; k < total; k++) {
-        dvb_hotplug_bridge_t b = bridge_of_discover(k, em_n, dib_n, sky_n);
+        dvb_hotplug_bridge_t b = bridge_of_discover(k, em_n, dib_n, sky_n,
+                                                    cx_n);
         uint16_t vid = 0, pid = 0;
         if (scan_bridge_vidpid(b, handles[k]->bus_number,
                                   handles[k]->device_address,
@@ -1011,6 +1025,7 @@ void userspace_dvb_shutdown(void) {
     if (hotplug_pipe_rd >= 0) { close(hotplug_pipe_rd); hotplug_pipe_rd = -1; }
     /* Reverse order of discovery — same convention as the rest of
      * the stack. */
+    dvb_it930x_shutdown();
     dvb_cx231xx_shutdown();
     dvb_dvbsky_shutdown();
     dvb_dib0700_shutdown();
