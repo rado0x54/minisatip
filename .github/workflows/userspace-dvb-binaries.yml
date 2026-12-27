@@ -69,6 +69,7 @@ jobs:
             arch: arm64-darwin
     runs-on: ${{ matrix.runner }}
     env:
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.arch == 'arm64-darwin' && '14.0' || '' }}
     steps:
       - uses: actions/checkout@v6
@@ -177,6 +178,7 @@ jobs:
           # build openssl+libsrt from source for Linux (catalinii style) or
           # Ubuntu's libsrt-openssl-dev gets rebuilt to not need those.
           cmake -B build \
+            -DVERSION_STRING="$RELEASE_TAG~$(git rev-parse --short HEAD)" \
             -DUSERSPACE_DVB=ON \
             -DDVB_LIBUSB_SOURCE_DIR="$PWD/dvb-libusb" \
             -DDVBCSA=ON \
@@ -194,6 +196,7 @@ jobs:
         run: |
           prefix="$GITHUB_WORKSPACE/macos-deps"
           cmake -B build \
+            -DVERSION_STRING="$RELEASE_TAG~$(git rev-parse --short HEAD)" \
             -DUSERSPACE_DVB=ON \
             -DDVB_LIBUSB_SOURCE_DIR="$PWD/dvb-libusb" \
             -DDVB_LIBUSB_PREFER_LIBUSB_STATIC=ON \
@@ -222,7 +225,10 @@ jobs:
               END { exit failed }
             '
           fi
-          ./build/minisatip --version || true
+          # The tag is only pushed after the build, so check the version here.
+          version="$(./build/minisatip --version 2>&1 || true)"
+          echo "$version"
+          grep -qF "minisatip version $RELEASE_TAG~" <<<"$version"
 
       - name: Package
         run: |
