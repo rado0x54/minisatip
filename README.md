@@ -8,7 +8,7 @@
 >
 > This is a fork of [catalinii/minisatip](https://github.com/catalinii/minisatip) that adds three capabilities on top of upstream:
 >
-> - **Userspace USB DVB driver** — talks to supported USB DVB and ATSC tuners (em28xx, dib0700, dvbsky, cx231xx, it930x bridges; e.g. WinTV-dualHD, MyGica T230C, Xbox One Digital TV Tuner in its EU DVB-T/T2/C and US ATSC versions, WinTV-HVR-955Q, Zenview / GTMEDIA HDTV Mate) directly through [`dvb-libusb`](https://github.com/rado0x54/dvb-libusb), with no kernel DVB module required. Useful on macOS and on Linux systems whose stock kernel ships without DVB support (e.g. Synology DSM and other appliance NAS distributions). Also supports **USB hotplug** — devices plugged in or removed at runtime are auto-registered / torn down. Enable with `-DUSERSPACE_DVB=ON`.
+> - **Userspace USB DVB driver** — talks to supported USB DVB and ATSC tuners (em28xx, dib0700, dvbsky, cx231xx, it930x bridges; e.g. WinTV-dualHD, MyGica T230C, Xbox One Digital TV Tuner in its EU DVB-T/T2/C and US ATSC versions, WinTV-HVR-955Q, Zenview / GTMEDIA HDTV Mate) directly through [`dvb-libusb`](https://github.com/rado0x54/dvb-libusb), with no kernel DVB module required. Useful on macOS and on Linux systems whose stock kernel ships without DVB support (e.g. Synology DSM and other appliance NAS distributions). Also supports **USB hotplug** — devices plugged in or removed at runtime are auto-registered / torn down. Enable with `-DUSERSPACE_DVB=ON`. If the kernel already provides a DVB frontend, that driver is used instead; choose explicitly with `--dvb-driver kernel` or `--dvb-driver userspace`.
 > - **HDHomeRun tuner emulation** — exposes minisatip's tuners over the SiliconDust HDHomeRun discovery + HTTP-streaming protocol, so HDHR-native clients (Plex, Channels, etc.) can use any backend minisatip supports. Enable with `-DHDHOMERUN=ON` and `-p PLAYLIST`.
 > - **newcamd descrambler client** — connects to a newcamd-compatible cardserver as a card-emulation client, as an alternative to the dvbapi socket. One TCP connection per CAID, learned at login. Enable with `-DNEWCAMD=ON` and use `--newcamd host:port:user:pass:deskey`. The flag is repeatable, and a single value may carry several comma-separated endpoints. To keep credentials off the process command line (visible via `ps`) put them in the `MINISAT_NEWCAMD` env var instead — minisatip reads it at startup using the same syntax:
 >
@@ -296,6 +296,11 @@ Help
 * --hw-descrambler: Enable hardware descrambler (Enigma2 CA ioctl). Disabled by default
 
 * --enigma-ddci: Enable the enigma DVR loopback on any model. Disabled by default
+
+* --dvb-driver <auto|kernel|userspace>: driver used for the local DVB tuners (only with `-DUSERSPACE_DVB=ON`)
+	* auto (default): kernel if it provides any DVB frontend, otherwise userspace
+	* kernel: never open USB tuners directly
+	* userspace: ignore the kernel DVB devices (implies -N)
 
 * -3 --ca-pin mapping_string: set the pin for CIs
 	* The format is: ADAPTER1:PIN,ADAPTER2-ADAPTER4:PIN

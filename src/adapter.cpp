@@ -92,15 +92,6 @@ int adapter_register(adapter *ad) {
     return -1;
 }
 
-int adapter_find_by_fn(int fn) {
-    std::lock_guard<SMutex> lock(a_mutex);
-    for (size_t i = 0; i < a.size(); i++) {
-        if (a[i] && a[i]->fn == fn)
-            return static_cast<int>(i);
-    }
-    return -1;
-}
-
 adapter *adapter_alloc() {
     adapter *ad = new adapter();
 

@@ -4,6 +4,9 @@
 #include "utils/uuid.h"
 #include <stdint.h>
 #include <time.h>
+#ifndef DISABLE_USERSPACE_DVB
+#include "dvb_driver.h"
+#endif
 
 typedef struct struct_opts {
     char *rrtp;
@@ -87,6 +90,7 @@ typedef struct struct_opts {
     const char *cache_dir;
 #ifndef DISABLE_USERSPACE_DVB
     const char *firmware_dir; // NULL = use FIRMWARE_DIR env + fallback probe
+    dvb_driver_t dvb_driver;
 #endif
 #ifndef DISABLE_HDHOMERUN
     // HDHomeRun emulation activates when -p / --playlist resolves

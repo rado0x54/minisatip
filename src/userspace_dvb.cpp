@@ -76,6 +76,9 @@ constexpr size_t DVB_ADAPTER_BUFFER = 1024 * 1024;
  * ts_locked/counters need no locking. */
 
 struct adapter_state {
+    /* Slot in a[], -1 until registered. ad->fn can't identify it:
+     * other adapter types use the same fn values. */
+    int                    aid = -1;
     dvb_frontend_handle_t *handle;          /* set at find_*_adapter */
     int                    dvr_fd;          /* engine's wake fd; -1 */
 
@@ -113,8 +116,8 @@ adapter_state g_state[MAX_ADAPTERS];
 int           g_state_count = 0;
 
 /* Lock ordering: a_mutex -> ad->mutex -> g_state_mutex. g_state_mutex
- * MUST NOT be held when calling adapter_register / adapter_find_by_fn /
- * init_hw / close_adapter. Take it briefly to read or publish g_state[];
+ * MUST NOT be held when calling adapter_register / init_hw /
+ * close_adapter. Take it briefly to read or publish g_state[];
  * release before dispatching into adapter.cpp. */
 SMutex g_state_mutex;
 
@@ -675,6 +678,7 @@ int register_handle(dvb_frontend_handle_t *handle,
                     uint16_t vid, uint16_t pid,
                     bool call_init_hw) {
     int fn = -1;
+    int ai = -1;
     {
         std::lock_guard<SMutex> lk(g_state_mutex);
         /* Prefer reusing the same-identity vacated slot. */
@@ -702,9 +706,9 @@ int register_handle(dvb_frontend_handle_t *handle,
             g_state_count++;
         }
         g_state[fn].handle = handle;
+        ai = g_state[fn].aid;
     }
 
-    int ai = adapter_find_by_fn(fn);
     if (ai < 0) {
         adapter *ad = adapter_alloc();
         if (!ad) {
@@ -720,6 +724,10 @@ int register_handle(dvb_frontend_handle_t *handle,
             g_state[fn].handle = nullptr;
             LOG("hotplug: no free a[] slot for %s", handle->display_name);
             return -1;
+        }
+        {
+            std::lock_guard<SMutex> lk(g_state_mutex);
+            g_state[fn].aid = ai;
         }
         LOG("userspace_dvb: registered adapter slot=%d fn=%d (%s) %04x:%04x",
             ai, fn, handle->display_name, vid, pid);
@@ -829,6 +837,7 @@ void handle_left(const dvb_hotplug_event_t &ev) {
      * the remaining idle siblings whose sys[] would otherwise stay
      * advertised forever. */
     int matched[MAX_ADAPTERS];
+    int matched_aid[MAX_ADAPTERS];
     int n_matched = 0;
     {
         std::lock_guard<SMutex> lk(g_state_mutex);
@@ -838,6 +847,7 @@ void handle_left(const dvb_hotplug_event_t &ev) {
                 g_state[i].handle->device_address == ev.devaddr) {
                 /* Mark BEFORE close_adapter so dvb_close sees the flag. */
                 g_state[i].engine_dead = true;
+                matched_aid[n_matched] = g_state[i].aid;
                 matched[n_matched++] = i;
             }
         }
@@ -846,7 +856,7 @@ void handle_left(const dvb_hotplug_event_t &ev) {
 
     for (int k = 0; k < n_matched; k++) {
         int fn = matched[k];
-        int ai = adapter_find_by_fn(fn);
+        int ai = matched_aid[k];
         adapter *ad = get_adapter_slot(ai);
         bool was_enabled = ad && ad->enabled;
         LOG("hotplug: LEFT bus=%u devaddr=%u fn=%d a=%d enabled=%d",
@@ -901,7 +911,42 @@ dvb_hotplug_bridge_t bridge_of_discover(int handle_idx, int em_n, int dib_n,
 
 /* ---- Public entry points ---------------------------------------- */
 
+#ifdef TESTING
+int userspace_dvb_test_register(dvb_frontend_handle_t *handle, uint16_t vid,
+                                uint16_t pid) {
+    return register_handle(handle, DVB_HOTPLUG_BRIDGE_CX231XX, vid, pid,
+                           /*call_init_hw=*/false);
+}
+
+void userspace_dvb_test_left(uint8_t bus, uint8_t devaddr) {
+    dvb_hotplug_event_t ev = {};
+    ev.kind    = DVB_HOTPLUG_LEFT;
+    ev.bus     = bus;
+    ev.devaddr = devaddr;
+    handle_left(ev);
+}
+#endif
+
 void find_userspace_dvb_adapter() {
+    /* LOG0: the choice must be visible without -l. Return before any
+     * libusb call, as opening a tuner detaches its kernel driver. */
+    if (select_dvb_driver(opts.dvb_driver, opts.disable_dvb, "/dev/dvb") ==
+        dvb_driver_t::KERNEL) {
+        if (opts.disable_dvb) {
+            LOG0("DVB driver: kernel, but -N disables it: no local tuners");
+        } else if (opts.dvb_driver == dvb_driver_t::KERNEL) {
+            LOG0("DVB driver: kernel (--dvb-driver)");
+        } else {
+            LOG0("DVB driver: kernel (found a frontend in /dev/dvb), use "
+                 "--dvb-driver userspace to override");
+        }
+        return;
+    }
+    LOG0("DVB driver: userspace (%s)",
+         opts.dvb_driver == dvb_driver_t::USERSPACE ? "--dvb-driver"
+         : opts.disable_dvb                         ? "kernel disabled by -N"
+                            : "no kernel frontend in /dev/dvb");
+
     /* adapter_register manages a[] under a_mutex. */
 
     /* Plumb the firmware directory into linuxdvbkpi before any
