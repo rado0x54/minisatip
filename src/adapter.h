@@ -202,7 +202,6 @@ int init_all_hw();
 int getAdaptersCount();
 adapter *adapter_alloc();
 int adapter_register(adapter *ad);
-int adapter_find_by_fn(int fn);
 // a[aid] for a valid aid, allocated when missing
 adapter *get_or_alloc_adapter(int aid);
 void adapter_resize_buffers();

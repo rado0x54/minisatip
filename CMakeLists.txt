@@ -418,7 +418,12 @@ if(BUILD_TESTING)
         tests/test_srt.cpp
         tests/test_dvb_charset.cpp
         tests/test_segmented_pool.cpp
+        tests/test_dvb_driver.cpp
     )
+    if(USERSPACE_DVB)
+        list(APPEND TEST_SOURCES tests/test_userspace_dvb.cpp)
+        list(APPEND TEST_LIBS dvb_libusb::dvb_libusb)
+    endif()
 
     # Re-use MINISATIP_SOURCES and adjust for tests
     set(TEST_MAIN_SOURCES ${MINISATIP_SOURCES})
@@ -448,6 +453,9 @@ if(BUILD_TESTING)
         target_compile_definitions(test_main_lib PRIVATE DISABLE_DVBCSA)
     endif()
     target_compile_options(test_main_lib PRIVATE -fno-omit-frame-pointer)
+    if(USERSPACE_DVB)
+        target_link_libraries(test_main_lib PRIVATE dvb_libusb::dvb_libusb)
+    endif()
     if(TEST_SANITIZERS)
         target_compile_options(test_main_lib PRIVATE
             -fsanitize=address

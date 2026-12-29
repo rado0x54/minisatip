@@ -147,6 +147,7 @@ int rtsp, http, si, si1, ssdp1;
 #define CLIENT_SEND_BUFFER_OPT (LONG_OPT_ONLY_START + 4)
 #define FIRMWARE_DIR_OPT (LONG_OPT_ONLY_START + 8)
 #define NEWCAMD_OPT (LONG_OPT_ONLY_START + 9)
+#define DVB_DRIVER_OPT (LONG_OPT_ONLY_START + 10)
 #define HW_DESCRAMBLER_OPT (LONG_OPT_ONLY_START + 5)
 #define SDT_CHARSET_OPT (LONG_OPT_ONLY_START + 6)
 #define ENIGMA_DDCI_OPT (LONG_OPT_ONLY_START + 7)
@@ -225,6 +226,7 @@ static const struct option long_options[] = {
 #endif
 #ifndef DISABLE_USERSPACE_DVB
     {"firmware-dir", required_argument, NULL, FIRMWARE_DIR_OPT},
+    {"dvb-driver", required_argument, NULL, DVB_DRIVER_OPT},
 #endif
     {"hw-descrambler", no_argument, NULL, HW_DESCRAMBLER_OPT},
     {"enigma-ddci", no_argument, NULL, ENIGMA_DDCI_OPT},
@@ -610,6 +612,11 @@ Help\n\
 * --firmware-dir <path>: directory containing DVB chip-driver firmware blobs\n\
 \t* Overrides $FIRMWARE_DIR and the built-in fallback search\n\
 \t  (/usr/local/share/minisatip/firmware, /usr/local/lib/firmware, /usr/lib/firmware, /lib/firmware)\n\
+\n\
+* --dvb-driver <auto|kernel|userspace>: driver used for the local DVB tuners\n\
+\t* auto (default): kernel if it provides a usable DVB tuner, otherwise userspace\n\
+\t* kernel: never open USB tuners directly\n\
+\t* userspace: ignore the kernel DVB devices (implies -N)\n\
 \n"
 #endif
 #ifndef DISABLE_DVBCA
@@ -1250,6 +1257,18 @@ void set_options(int argc, char *argv[]) {
         case FIRMWARE_DIR_OPT:
             opts.firmware_dir = optarg;
             break;
+
+        case DVB_DRIVER_OPT: {
+            auto driver = parse_dvb_driver(optarg);
+            if (!driver) {
+                LOG("Invalid --dvb-driver value, expected auto, kernel or "
+                    "userspace");
+                usage();
+                exit(1);
+            }
+            opts.dvb_driver = *driver;
+            break;
+        }
 #endif
         case HW_DESCRAMBLER_OPT:
             opts.hw_descrambler = 1;
@@ -1271,6 +1290,12 @@ void set_options(int argc, char *argv[]) {
         }
         }
     }
+
+#ifndef DISABLE_USERSPACE_DVB
+    // Reuse -N so that the kernel scan needs no knowledge of --dvb-driver
+    if (opts.dvb_driver == dvb_driver_t::USERSPACE)
+        opts.disable_dvb = 1;
+#endif
 
 #ifndef DISABLE_HDHOMERUN
     // HDHomeRun emulation: activate iff -p resolves to a real M3U
