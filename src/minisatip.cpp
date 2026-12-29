@@ -614,7 +614,7 @@ Help\n\
 \t  (/usr/local/share/minisatip/firmware, /usr/local/lib/firmware, /usr/lib/firmware, /lib/firmware)\n\
 \n\
 * --dvb-driver <auto|kernel|userspace>: driver used for the local DVB tuners\n\
-\t* auto (default): kernel if it provides any DVB frontend, otherwise userspace\n\
+\t* auto (default): kernel if it provides a usable DVB tuner, otherwise userspace\n\
 \t* kernel: never open USB tuners directly\n\
 \t* userspace: ignore the kernel DVB devices (implies -N)\n\
 \n"

@@ -12,6 +12,16 @@
 
 #include "adapter.h"
 
+// Call before userspace tuners register: they use ADAPTER_DVB as well.
+inline bool kernel_tuner_registered() {
+    for (int i = 0; i < MAX_ADAPTERS; i++) {
+        const adapter *ad = get_adapter_slot(i);
+        if (ad && ad->type == ADAPTER_DVB)
+            return true;
+    }
+    return false;
+}
+
 void find_userspace_dvb_adapter();
 void userspace_dvb_shutdown(void);
 

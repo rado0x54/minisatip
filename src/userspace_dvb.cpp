@@ -930,22 +930,27 @@ void userspace_dvb_test_left(uint8_t bus, uint8_t devaddr) {
 void find_userspace_dvb_adapter() {
     /* LOG0: the choice must be visible without -l. Return before any
      * libusb call, as opening a tuner detaches its kernel driver. */
-    if (select_dvb_driver(opts.dvb_driver, opts.disable_dvb, "/dev/dvb") ==
+    if (select_dvb_driver(opts.dvb_driver, kernel_tuner_registered()) ==
         dvb_driver_t::KERNEL) {
+#ifdef DISABLE_LINUXDVB
+        LOG0("DVB driver: kernel, but this build has no kernel DVB support: "
+             "no local tuners");
+#else
         if (opts.disable_dvb) {
             LOG0("DVB driver: kernel, but -N disables it: no local tuners");
         } else if (opts.dvb_driver == dvb_driver_t::KERNEL) {
             LOG0("DVB driver: kernel (--dvb-driver)");
         } else {
-            LOG0("DVB driver: kernel (found a frontend in /dev/dvb), use "
+            LOG0("DVB driver: kernel (found a kernel tuner), use "
                  "--dvb-driver userspace to override");
         }
+#endif
         return;
     }
     LOG0("DVB driver: userspace (%s)",
          opts.dvb_driver == dvb_driver_t::USERSPACE ? "--dvb-driver"
          : opts.disable_dvb                         ? "kernel disabled by -N"
-                            : "no kernel frontend in /dev/dvb");
+                                                    : "no kernel tuner found");
 
     /* adapter_register manages a[] under a_mutex. */
 
